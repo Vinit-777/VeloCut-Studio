@@ -70,6 +70,12 @@ class BackgroundPreRenderer:
     def __init__(self):
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._active_run_id: str = "init"
+        self._active_workers: set = set()
+
+    def set_active_run(self, run_id: str) -> None:
+        with self._lock:
+            self._active_run_id = str(run_id)
 
     def make_key(self, run_id: str, source: str, clip: Dict[str, Any], cfg: Dict[str, Any]) -> str:
         payload = json.dumps(
@@ -77,8 +83,6 @@ class BackgroundPreRenderer:
                 "run_id": run_id,
                 "src": source,
                 "rank": clip["rank"],
-                "start": clip["start"],
-                "end": clip["end"],
                 "cfg": {k: v for k, v in cfg.items() if k not in ("http_headers", "direct_mp4")},
             },
             sort_keys=True,
@@ -90,55 +94,87 @@ class BackgroundPreRenderer:
             job = self._jobs.get(key)
             return dict(job) if job else None
 
-    def start_background(self, key: str, source: str, clip: Dict[str, Any], cfg: Dict[str, Any]) -> None:
+    def start_sequence(
+        self,
+        run_id: str,
+        source: str,
+        clips: List[Dict[str, Any]],
+        start_idx: int,
+        cfg: Dict[str, Any],
+    ) -> None:
+        """Silently render remaining clips (2, 3, ...) one-by-one in the background."""
         with self._lock:
-            existing = self._jobs.get(key)
-            if existing and existing["status"] in ("running", "done"):
+            self._active_run_id = str(run_id)
+            worker_tag = f"{run_id}_{start_idx}"
+            if worker_tag in self._active_workers:
                 return
-            self._jobs[key] = {"status": "running", "result": None, "error": None}
+            pending = []
+            for c in clips[start_idx:]:
+                k = self.make_key(run_id, source, c, cfg)
+                ex = self._jobs.get(k)
+                if not (ex and ex["status"] in ("running", "done")):
+                    pending.append((k, copy.deepcopy(c)))
+                    self._jobs[k] = {"status": "queued", "result": None, "error": None}
+            if not pending:
+                return
+            self._active_workers.add(worker_tag)
 
-        clip_copy = copy.deepcopy(clip)
         cfg_copy = copy.deepcopy(cfg)
 
-        def _worker():
-            out_file = f"outputs/clippulse_r{clip_copy['rank']}_{int(time.time() * 1000)}.mp4"
+        def _seq_worker() -> None:
             try:
-                info = render_viral_reel(
-                    source=source,
-                    clip_data=clip_copy,
-                    output_path=out_file,
-                    framing_mode=cfg_copy["framing_mode"],
-                    video_type=cfg_copy["video_type"],
-                    caption_lang=cfg_copy["caption_lang"],
-                    style_name=cfg_copy["style_name"],
-                    transition_style=cfg_copy["transition_style"],
-                    fast_stream_mode=cfg_copy["fast_heatmap_mode"],
-                    show_captions=cfg_copy["show_captions"],
-                    show_emojis=cfg_copy["show_emojis"],
-                    show_hook_banner=cfg_copy["show_hook_banner"],
-                    show_progress_bar=cfg_copy["show_progress_bar"],
-                    smooth_outro=cfg_copy["smooth_outro"],
-                    dynamic_zoom=cfg_copy["dynamic_zoom"],
-                    color_punch=cfg_copy["color_punch"],
-                    audio_polish=cfg_copy["audio_polish"],
-                    outro_text=cfg_copy["outro_text"],
-                    bg_music_path=cfg_copy["bg_music_path"],
-                    direct_mp4=cfg_copy.get("direct_mp4"),
-                    http_headers=cfg_copy.get("http_headers"),
-                    video_title=cfg_copy.get("video_title", ""),
-                    engine_mode=cfg_copy.get("engine_mode", "auto"),
-                )
-                with self._lock:
-                    self._jobs[key]["status"] = "done"
-                    self._jobs[key]["result"] = info
-                    self._jobs[key]["words"] = clip_copy.get("words", [])
-                    self._jobs[key]["updated_meta"] = info.get("updated_meta", {})
-            except Exception as exc:
-                with self._lock:
-                    self._jobs[key]["status"] = "error"
-                    self._jobs[key]["error"] = str(exc)
+                for k, clip_copy in pending:
+                    with self._lock:
+                        if self._active_run_id != str(run_id):
+                            break
+                        ex = self._jobs.get(k)
+                        if ex and ex["status"] == "done":
+                            continue
+                        self._jobs[k] = {"status": "running", "result": None, "error": None}
 
-        threading.Thread(target=_worker, daemon=True).start()
+                    out_file = f"outputs/clippulse_bg_r{clip_copy['rank']}_{int(time.time() * 1000)}.mp4"
+                    try:
+                        info = render_viral_reel(
+                            source=source,
+                            clip_data=clip_copy,
+                            output_path=out_file,
+                            framing_mode=cfg_copy["framing_mode"],
+                            video_type=cfg_copy["video_type"],
+                            caption_lang=cfg_copy["caption_lang"],
+                            style_name=cfg_copy["style_name"],
+                            transition_style=cfg_copy["transition_style"],
+                            fast_stream_mode=cfg_copy["fast_heatmap_mode"],
+                            show_captions=cfg_copy["show_captions"],
+                            show_emojis=cfg_copy["show_emojis"],
+                            show_hook_banner=cfg_copy["show_hook_banner"],
+                            show_progress_bar=cfg_copy["show_progress_bar"],
+                            smooth_outro=cfg_copy["smooth_outro"],
+                            dynamic_zoom=cfg_copy["dynamic_zoom"],
+                            color_punch=cfg_copy["color_punch"],
+                            audio_polish=cfg_copy["audio_polish"],
+                            outro_text=cfg_copy["outro_text"],
+                            bg_music_path=cfg_copy["bg_music_path"],
+                            direct_mp4=cfg_copy.get("direct_mp4"),
+                            http_headers=cfg_copy.get("http_headers"),
+                            video_title=cfg_copy.get("video_title", ""),
+                            engine_mode=cfg_copy.get("engine_mode", "auto"),
+                        )
+                        with self._lock:
+                            self._jobs[k] = {
+                                "status": "done",
+                                "result": info,
+                                "words": clip_copy.get("words", []),
+                                "updated_meta": info.get("updated_meta", {}),
+                                "error": None,
+                            }
+                    except Exception as exc:
+                        with self._lock:
+                            self._jobs[k] = {"status": "error", "result": None, "error": str(exc)}
+            finally:
+                with self._lock:
+                    self._active_workers.discard(worker_tag)
+
+        threading.Thread(target=_seq_worker, daemon=True).start()
 
 
 @st.cache_resource(max_entries=1)
@@ -193,12 +229,14 @@ def _cleanup_old_outputs(max_age_hours: float = 2.0) -> None:
 
 
 def _clear_previous_clips() -> None:
+    new_run_id = f"run_{int(time.time() * 1000)}"
     st.session_state.analysis = None
     st.session_state.active_source = None
     st.session_state.rendered_reels = {}
     st.session_state.shown_count = 1
-    st.session_state.run_id = f"run_{int(time.time() * 1000)}"
+    st.session_state.run_id = new_run_id
     st.session_state.generation_timings = None
+    pool.set_active_run(new_run_id)
 
 
 def _select_caption_preset(preset_name: str) -> None:
@@ -595,10 +633,7 @@ def _kickoff_next_background_clip(
     cfg: Dict[str, Any],
 ) -> None:
     if source and clips and shown_count < len(clips):
-        next_clip = clips[shown_count]
-        if next_clip["rank"] not in st.session_state.rendered_reels:
-            key = pool.make_key(run_id, source, next_clip, cfg)
-            pool.start_background(key, source, next_clip, cfg)
+        pool.start_sequence(run_id, source, clips, start_idx=shown_count, cfg=cfg)
 
 
 # =============================================================================
@@ -1170,6 +1205,7 @@ if tab_studio.open:
                     expanded=False,
                     on_change="rerun",
                     icon=":material/analytics:",
+                    key=f"curve_exp_{st.session_state.run_id}",
                 )
                 if curve_exp.open:
                     with curve_exp:
@@ -1181,14 +1217,16 @@ if tab_studio.open:
 
             for clip in clips[:shown_count]:
                 rank = clip["rank"]
+                run_id_cur = st.session_state.run_id
                 rendered = st.session_state.rendered_reels.get(rank)
+                bg_job = None
                 if not rendered:
-                    bg_key = pool.make_key(st.session_state.run_id, active_source, clip, render_cfg)
+                    bg_key = pool.make_key(run_id_cur, active_source, clip, render_cfg)
                     bg_job = pool.get_job(bg_key)
                     if bg_job and bg_job.get("status") == "done" and bg_job.get("result"):
                         rendered = bg_job["result"]
                         st.session_state.rendered_reels[rank] = rendered
-                        if bg_job.get("words") and not clip.get("words"):
+                        if bg_job.get("words"):
                             clip["words"] = bg_job["words"]
                         upd_bg = bg_job.get("updated_meta") or {}
                         for k_m in ("hook_title", "reason", "social_caption"):
@@ -1220,7 +1258,7 @@ if tab_studio.open:
                         edited_title = st.text_input(
                             "Opening card headline",
                             value=clip["hook_title"],
-                            key=f"title_edit_{st.session_state.run_id}_{rank}",
+                            key=f"title_edit_{run_id_cur}_{rank}",
                         )
                         clip["hook_title"] = edited_title
 
@@ -1231,7 +1269,13 @@ if tab_studio.open:
                             st.caption("Suggested post caption:")
                             st.code(clip["social_caption"], language=None)
 
-                        tr_exp = st.expander("Spoken transcript", expanded=False, on_change="rerun", icon=":material/subtitles:")
+                        tr_exp = st.expander(
+                            "Spoken transcript",
+                            expanded=False,
+                            on_change="rerun",
+                            icon=":material/subtitles:",
+                            key=f"tr_exp_{run_id_cur}_{rank}",
+                        )
                         if tr_exp.open:
                             with tr_exp:
                                 preview_txt = " ".join(w["word"] for w in words)
@@ -1241,7 +1285,7 @@ if tab_studio.open:
                             "Apply changes & re-render",
                             icon=":material/refresh:",
                             width="stretch",
-                            key=f"rerender_btn_{st.session_state.run_id}_{rank}",
+                            key=f"rerender_btn_{run_id_cur}_{rank}",
                         ):
                             try:
                                 _render_clip_with_live_timing(active_source, clip, render_cfg)
@@ -1265,7 +1309,7 @@ if tab_studio.open:
                                     icon=":material/download:",
                                     width="stretch",
                                     type="primary",
-                                    key=f"dl_btn_{st.session_state.run_id}_{rank}",
+                                    key=f"dl_btn_{run_id_cur}_{rank}",
                                 )
                             with dl_c2:
                                 st.download_button(
@@ -1275,10 +1319,25 @@ if tab_studio.open:
                                     mime="text/plain",
                                     icon=":material/closed_caption:",
                                     width="stretch",
-                                    key=f"srt_btn_{st.session_state.run_id}_{rank}",
+                                    key=f"srt_btn_{run_id_cur}_{rank}",
                                 )
+                        elif bg_job and bg_job.get("status") == "error":
+                            st.error(f"Background render failed: {bg_job.get('error')}", icon=":material/error:")
                         else:
-                            st.info("Clip is rendering in the background. Click **Apply changes & re-render** to build immediately.", icon=":material/schedule:")
+                            @st.fragment(run_every=1.5)
+                            def _wait_bg_clip(r_rank: int = rank, j_key: str = pool.make_key(run_id_cur, active_source, clip, render_cfg)) -> None:
+                                st_now = pool.get_job(j_key)
+                                if st_now and st_now.get("status") == "done" and st_now.get("result"):
+                                    st.rerun(scope="app")
+                                elif st_now and st_now.get("status") == "error":
+                                    st.rerun(scope="app")
+                                else:
+                                    st.info(
+                                        f"Finishing Clip #{r_rank} in the background — video will appear automatically when ready...",
+                                        icon=":material/schedule:",
+                                    )
+
+                            _wait_bg_clip()
 
                     # On-demand Creator Toolkit (executes ONLY when expanded)
                     tk_exp = st.expander(
@@ -1286,12 +1345,14 @@ if tab_studio.open:
                         expanded=False,
                         on_change="rerun",
                         icon=":material/design_services:",
+                        key=f"tk_exp_{run_id_cur}_{rank}",
                     )
                     if tk_exp.open:
                         with tk_exp:
                             tk_thumb, tk_copy = st.tabs(
                                 ["Thumbnail generator", "Social titles & hashtags"],
                                 on_change="rerun",
+                                key=f"tk_tabs_{run_id_cur}_{rank}",
                             )
 
                             if tk_thumb.open:
@@ -1307,31 +1368,31 @@ if tab_studio.open:
                                                 "Clean Editorial (Luxury Glow)",
                                                 "Cinematic Drama (High-Contrast Red)",
                                             ],
-                                            key=f"th_style_{rank}",
+                                            key=f"th_style_{run_id_cur}_{rank}",
                                         )
-                                        th_headline = st.text_input("Cover headline", value=clip["hook_title"][:45], key=f"th_head_{rank}")
+                                        th_headline = st.text_input("Cover headline", value=clip["hook_title"][:45], key=f"th_head_{run_id_cur}_{rank}")
                                     with tc2:
                                         th_ratio = st.segmented_control(
                                             "Aspect ratio",
                                             ["9:16 Vertical", "16:9 Landscape"],
                                             default="9:16 Vertical",
-                                            key=f"th_ratio_{rank}",
+                                            key=f"th_ratio_{run_id_cur}_{rank}",
                                         )
                                         if th_ratio is None:
                                             th_ratio = "9:16 Vertical"
-                                        th_badge = st.text_input("Top badge", value="MUST WATCH 🔥", key=f"th_badge_{rank}")
+                                        th_badge = st.text_input("Top badge", value="MUST WATCH 🔥", key=f"th_badge_{run_id_cur}_{rank}")
 
                                     clip_dur = max(2.0, float(clip["end"] - clip["start"]))
                                     ts_options = get_recommended_frame_timestamps(clip_dur)
                                     ts_labels = [opt[0] for opt in ts_options]
-                                    chosen_ts_label = st.selectbox("Source frame moment", ts_labels, index=min(1, len(ts_labels) - 1), key=f"th_ts_sel_{rank}")
+                                    chosen_ts_label = st.selectbox("Source frame moment", ts_labels, index=min(1, len(ts_labels) - 1), key=f"th_ts_sel_{run_id_cur}_{rank}")
                                     chosen_ts = next(opt[1] for opt in ts_options if opt[0] == chosen_ts_label)
 
-                                    th_state_key = f"thumb_{st.session_state.run_id}_{rank}"
+                                    th_state_key = f"thumb_{run_id_cur}_{rank}"
                                     rendered_out = rendered["output_path"] if (rendered and Path(rendered["output_path"]).exists()) else None
                                     can_extract_local = bool(active_source and not str(active_source).startswith(("http://", "https://")) and Path(active_source).exists())
 
-                                    if st.button("Generate cover thumbnail", key=f"btn_gen_th_{rank}", type="primary", width="stretch"):
+                                    if st.button("Generate cover thumbnail", key=f"btn_gen_th_{run_id_cur}_{rank}", type="primary", width="stretch"):
                                         style_key_map = {
                                             "Hormozi Impact (Yellow/Green Pop)": "hormozi",
                                             "Neon Cyber (Cyan/Pink Glow)": "neon",
@@ -1371,13 +1432,13 @@ if tab_studio.open:
                                             file_name=f"ClipPulse_Thumb_r{rank}_{slug}.jpg",
                                             mime="image/jpeg",
                                             width="stretch",
-                                            key=f"dl_th_{rank}",
+                                            key=f"dl_th_{run_id_cur}_{rank}",
                                         )
 
                             if tk_copy.open:
                                 with tk_copy:
-                                    cap_state_key = f"caps_{st.session_state.run_id}_{rank}"
-                                    if st.button("Generate titles & hashtags", key=f"btn_regen_caps_{rank}", type="primary", width="stretch") or (cap_state_key not in st.session_state):
+                                    cap_state_key = f"caps_{run_id_cur}_{rank}"
+                                    if st.button("Generate titles & hashtags", key=f"btn_regen_caps_{run_id_cur}_{rank}", type="primary", width="stretch") or (cap_state_key not in st.session_state):
                                         with st.spinner("Drafting platform titles and hashtags..."):
                                             clip_transcript = " ".join(str(w.get("word", "")).strip() for w in words)
                                             video_title_val = (
@@ -1394,37 +1455,63 @@ if tab_studio.open:
                                     if cap_state_key in st.session_state:
                                         cdata = st.session_state[cap_state_key]
                                         st.caption(f"Source: {cdata.get('source', 'ClipPulse Engine')}")
-                                        p_yt, p_ig, p_tt, p_li = st.tabs(["YouTube Shorts", "Instagram Reels", "TikTok", "LinkedIn"])
+                                        p_yt, p_ig, p_tt, p_li = st.tabs(
+                                            ["YouTube Shorts", "Instagram Reels", "TikTok", "LinkedIn"],
+                                            key=f"soc_tabs_{run_id_cur}_{rank}",
+                                        )
                                         with p_yt:
                                             yt = cdata.get("youtube", {})
                                             st.code(yt.get("title", ""), language=None)
-                                            st.text_area("YouTube description", yt.get("description", ""), height=110, key=f"yt_desc_{rank}")
+                                            st.text_area("YouTube description", yt.get("description", ""), height=110, key=f"yt_desc_{run_id_cur}_{rank}")
                                             st.code(yt.get("tags", ""), language=None)
                                         with p_ig:
                                             ig = cdata.get("instagram", {})
                                             st.code(ig.get("hook", ""), language=None)
-                                            st.text_area("Instagram caption", ig.get("caption", ""), height=130, key=f"ig_cap_{rank}")
+                                            st.text_area("Instagram caption", ig.get("caption", ""), height=130, key=f"ig_cap_{run_id_cur}_{rank}")
                                         with p_tt:
                                             tt = cdata.get("tiktok", {})
-                                            st.text_area("TikTok caption", tt.get("caption", ""), height=100, key=f"tt_cap_{rank}")
+                                            st.text_area("TikTok caption", tt.get("caption", ""), height=100, key=f"tt_cap_{run_id_cur}_{rank}")
                                         with p_li:
                                             li = cdata.get("linkedin", {})
-                                            st.text_area("LinkedIn post", li.get("post", ""), height=130, key=f"li_post_{rank}")
+                                            st.text_area("LinkedIn post", li.get("post", ""), height=130, key=f"li_post_{run_id_cur}_{rank}")
 
             if shown_count < len(clips):
                 next_clip = clips[shown_count]
                 next_key = pool.make_key(st.session_state.run_id, active_source, next_clip, render_cfg)
-                bg_job = pool.get_job(next_key)
-                ready_note = "Ready in background cache" if (bg_job and bg_job["status"] == "done") else "Rendering in background"
-                with st.container(border=True):
-                    nc1, nc2 = st.columns([3.0, 1.3], vertical_alignment="center")
-                    with nc1:
-                        st.markdown(f"**Next highlight:** {next_clip['hook_title']} ({_fmt_ts(next_clip['start'])} – {_fmt_ts(next_clip['end'])})")
-                        st.caption(f"Status: {ready_note}")
-                    with nc2:
-                        if st.button("Reveal next clip", icon=":material/expand_more:", width="stretch", key=f"reveal_next_{shown_count}"):
-                            st.session_state.shown_count += 1
-                            st.rerun()
+                next_btn_key = f"reveal_next_{st.session_state.run_id}_{shown_count}"
+
+                @st.fragment(run_every=1.8)
+                def _render_next_clip_bar(
+                    n_clip: Dict[str, Any] = next_clip,
+                    n_key: str = next_key,
+                    btn_key: str = next_btn_key,
+                    n_num: int = shown_count + 1,
+                ) -> None:
+                    bg_job = pool.get_job(n_key)
+                    is_ready = bool(bg_job and bg_job.get("status") == "done")
+                    has_err = bool(bg_job and bg_job.get("status") == "error")
+                    with st.container(border=True):
+                        nc1, nc2 = st.columns([3.0, 1.3], vertical_alignment="center")
+                        with nc1:
+                            st.markdown(f"**Clip #{n_num} queued silently:** {n_clip['hook_title']} ({_fmt_ts(n_clip['start'])} – {_fmt_ts(n_clip['end'])})")
+                            if is_ready:
+                                st.badge("Ready in background — loads instantly", color="green", icon=":material/check_circle:")
+                            elif has_err:
+                                st.caption(f"Background status: {bg_job.get('error')}")
+                            else:
+                                st.caption("Rendering silently in background while you review above...")
+                        with nc2:
+                            if st.button(
+                                "Next clip",
+                                type="primary" if is_ready else "secondary",
+                                icon=":material/skip_next:",
+                                width="stretch",
+                                key=btn_key,
+                            ):
+                                st.session_state.shown_count += 1
+                                st.rerun()
+
+                _render_next_clip_bar()
 
 
 # =============================================================================
