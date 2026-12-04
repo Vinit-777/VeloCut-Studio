@@ -1856,9 +1856,9 @@ def render_viral_reel(
 
     seg_path = str(Path(temp_dir) / f"{Path(output_path).stem}_{uuid.uuid4().hex[:6]}_seg.mp4")
 
-    # 1. Pull true HD segment with +3.2s sentence-snap buffer
+    # 1. Pull true HD segment with +5.2s climax/sentence-completion runway
     target_dur = max(8.0, float(clip_data["end"]) - float(clip_data["start"]))
-    buffered_end = float(clip_data["end"]) + 3.2
+    buffered_end = float(clip_data["end"]) + 5.2
     log(f"Pulling HD {target_dur:.1f}s clip ({clip_data['start']}s - {clip_data['end']}s)...")
     prog(0.10, "Step 1/4: Pulling HD clip segment...")
     t0 = time.perf_counter()
@@ -2031,7 +2031,7 @@ def render_viral_reel(
         else "unsharp=5:5:0.30:5:5:0.0"
     )
 
-    voice_fade_d = min(0.32, actual_dur * 0.10)
+    voice_fade_d = min(0.16, actual_dur * 0.05)
     voice_fade_st = max(0.0, actual_dur - voice_fade_d)
     audio_trim = f"atrim=0:{actual_dur:.3f},asetpts=PTS-STARTPTS"
     voice_env = (

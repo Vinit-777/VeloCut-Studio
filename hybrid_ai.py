@@ -557,7 +557,7 @@ def propose_ml_candidate_windows(
     for s in starts:
         e = min(tot, s + target_dur)
         if pause_times and e < tot - 1.5:
-            near_p = [p for p in pause_times if (s + min_dur - 3.0) <= p <= min(tot, s + max_dur + 2.0)]
+            near_p = [p for p in pause_times if (s + max(14.0, min_dur - 6.0)) <= p <= min(tot, s + max_dur + 5.5)]
             if near_p:
                 e = float(min(near_p, key=lambda p: abs(p - e)))
 
@@ -771,11 +771,13 @@ def call_hybrid_llm(
             msgs.append({"role": "user", "content": prompt})
             for model_id, effort in models:
                 try:
+                    # Reasoning models (gpt-oss-20b/120b) consume reasoning tokens inside max_tokens
+                    effective_max = max(280, max_tokens) if "gpt-oss" in model_id else max_tokens
                     kwargs: Dict[str, Any] = {
                         "model": model_id,
                         "messages": msgs,
                         "temperature": temperature,
-                        "max_tokens": max_tokens,
+                        "max_tokens": effective_max,
                         "reasoning_effort": effort,
                     }
                     if json_mode:

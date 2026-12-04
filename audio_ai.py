@@ -90,11 +90,14 @@ HOOK_KEYWORDS = {
 HANGING_END_WORDS = {
     "aur", "ki", "ke", "ka", "ko", "se", "me", "mein", "par", "pe", "jo", "jab",
     "lekin", "magar", "kyunki", "isliye", "toh", "to", "hi", "bhi", "ya", "taki",
-    "jaise", "jisme", "jiski", "jiska", "iske", "uske", "apne", "wala", "wali",
+    "jaise", "jisme", "jiski", "jiska", "jisse", "iske", "uske", "apne", "wala", "wali",
+    "chahe", "agar", "yadi", "jabki", "parantu", "matlab", "yaani", "yani",
     "and", "but", "or", "so", "because", "that", "which", "who", "where", "when",
     "if", "the", "a", "an", "of", "in", "on", "at", "with", "for", "from", "by",
-    "और", "कि", "के", "का", "को", "से", "में", "पर", "जो", "जब", "लेकिन",
-    "क्योंकि", "इसलिए", "तो", "ही", "भी", "या", "जैसे", "जिसमें", "जिसकी",
+    "is", "are", "was", "were", "will", "would", "can", "could", "should", "into",
+    "और", "कि", "के", "का", "को", "से", "में", "पर", "जो", "जब", "लेकिन", "मगर",
+    "क्योंकि", "इसलिए", "तो", "ही", "भी", "या", "ताकि", "जैसे", "जिसमें", "जिसकी",
+    "जिससे", "चाहे", "अगर", "यदि", "जबकि", "परंतु", "मतलब", "यानि",
 }
 
 _DEV_VOWELS = {
@@ -898,14 +901,35 @@ def transcribe_audio(mp3_path: str, engine_mode: str = "auto") -> Dict[str, Any]
         return transcribe_local_whisper(mp3_path, model_size="base")
 
 
+def _snap_end_in_gap(
+    best_end: float,
+    words: List[Dict[str, Any]],
+    max_file_dur: float,
+) -> float:
+    """Place clip cutoff smoothly in the silence gap after best_end without leaking the next sentence."""
+    nxt_starts = [float(w["start"]) for w in words if float(w["start"]) >= best_end - 0.02]
+    if nxt_starts:
+        nxt_s = min(nxt_starts)
+        gap = max(0.0, nxt_s - best_end)
+        if gap >= 0.35:
+            pad = min(0.36, gap * 0.45)
+        elif gap >= 0.14:
+            pad = max(0.06, gap * 0.45)
+        else:
+            pad = max(0.03, gap * 0.4)
+        return round(min(max_file_dur, best_end + pad), 2)
+    return round(min(max_file_dur, best_end + 0.34), 2)
+
+
 def _find_clean_sentence_end(
     segments: List[Dict[str, Any]],
     words: List[Dict[str, Any]],
     target_dur: float,
     max_file_dur: float,
+    allow_llm_end: bool = True,
 ) -> float:
-    low_bound = max(14.0, target_dur - 6.0)
-    high_bound = min(max_file_dur, target_dur + 3.2)
+    low_bound = max(12.0, target_dur - 12.0)
+    high_bound = min(max_file_dur, target_dur + 5.2)
 
     punct_candidates: List[float] = []
     for seg in segments:
@@ -916,26 +940,97 @@ def _find_clean_sentence_end(
             if txt[-1] in ".?!।…" and last_word not in HANGING_END_WORDS:
                 punct_candidates.append(s_end)
 
-    if punct_candidates:
-        best = min(punct_candidates, key=lambda t: abs(t - target_dur))
-        return round(min(max_file_dur, best + 0.45), 2)
+    for i, w in enumerate(words):
+        w_end = float(w["end"])
+        if low_bound <= w_end <= high_bound:
+            tok = w["word"].strip()
+            clean = _clean_token(tok)
+            if tok and tok[-1] in ".?!।…" and clean not in HANGING_END_WORDS:
+                punct_candidates.append(w_end)
 
-    pause_candidates: List[float] = []
+    # Immediate zero-latency exit ONLY if a single clear terminal sentence+pause already sits right at target_dur
+    if punct_candidates:
+        best_p = min(punct_candidates, key=lambda t: abs(t - target_dur))
+        if (abs(best_p - target_dur) <= 1.2 and len(punct_candidates) == 1) or not allow_llm_end:
+            return _snap_end_in_gap(best_p, words, max_file_dur)
+
+    # Zero-extra-wall-time (~0.3s parallel) semantic climax snap when ASR lacks sentence punctuation or has multiple endings
+    if allow_llm_end and len(words) >= 8:
+        trail_start = max(10.0, low_bound - 2.0)
+        cand_items: List[Tuple[int, Dict[str, Any]]] = [
+            (idx, w) for idx, w in enumerate(words)
+            if trail_start <= float(w["end"]) <= high_bound - 0.15
+        ]
+        if len(cand_items) >= 5:
+            parts: List[str] = []
+            for pos, (idx, w) in enumerate(cand_items):
+                parts.append(f"[{idx}]{w['word']}({float(w['end']):.1f}s)")
+                if idx + 1 < len(words):
+                    gap_s = float(words[idx + 1]["start"]) - float(w["end"])
+                    if gap_s >= 0.22:
+                        parts.append(f"[PAUSE {gap_s:.2f}s]")
+            annotated_tail = " ".join(parts)
+            prompt = (
+                f"Below are numbered trailing words with timestamps and pauses from a short reel "
+                f"(target duration ~{target_dur:.1f}s, allowed window {low_bound:.1f}s to {high_bound - 0.15:.1f}s).\n"
+                "Pick the SINGLE word index [ID] where a COMPLETE thought, punchline, answer, or climax cleanly ENDS.\n"
+                "CRITICAL RULES:\n"
+                "- NEVER stop mid-clause, mid-question setup, or on an unfinished 'when/if/because/so/but/which/and/जब/लेकिन/अगर/चाहे/कि/और/तो' setup clause (for example, 'लेकिन जब आनलाइन में पढ़ाना शुरू किया' is an INCOMPLETE 'when...' setup — keep going until the main point finishes!).\n"
+                "- Prefer ending RIGHT AFTER a strong verdict, payoff, punchline, or [PAUSE] where the complete sentence lands.\n"
+                "- Flexibly shorten or extend within the allowed window so the ending feels 100% complete.\n"
+                'Return strictly JSON: {"end_id": <int>}\n\n'
+                f"TRAILING SPEECH:\n{annotated_tail}"
+            )
+            raw_end_json, _ = call_hybrid_llm(
+                prompt=prompt,
+                system_prompt="Return ONLY valid JSON: {\"end_id\": <int>} picking the cleanest complete sentence/climax ending.",
+                json_mode=True,
+                temperature=0.05,
+                fast=True,
+                max_tokens=320,
+            )
+            if raw_end_json:
+                try:
+                    parsed = json.loads(raw_end_json)
+                except Exception:
+                    m_j = re.search(r"\{.*\}", raw_end_json, re.DOTALL)
+                    parsed = json.loads(m_j.group(0)) if m_j else {}
+                pick_id = parsed.get("end_id")
+                if isinstance(pick_id, (int, float)):
+                    pi = int(pick_id)
+                    valid_ids = {idx for idx, _ in cand_items}
+                    if pi in valid_ids:
+                        tok_pick = _clean_token(words[pi]["word"])
+                        # Guard if LLM picked one word short of a hanging ending
+                        while pi + 1 < len(words) and tok_pick in HANGING_END_WORDS and float(words[pi + 1]["end"]) <= high_bound:
+                            pi += 1
+                            tok_pick = _clean_token(words[pi]["word"])
+                        return _snap_end_in_gap(float(words[pi]["end"]), words, max_file_dur)
+
+    if punct_candidates:
+        best_p = min(punct_candidates, key=lambda t: abs(t - target_dur))
+        return _snap_end_in_gap(best_p, words, max_file_dur)
+
+    # Strong pause snap (gap >= 0.28s first, then softer clause gap >= 0.16s)
+    strong_pauses: List[float] = []
+    soft_pauses: List[float] = []
     for i, w in enumerate(words):
         w_end = float(w["end"])
         if not (low_bound <= w_end <= high_bound):
             continue
-        tok = w["word"].strip()
-        clean = _clean_token(tok)
+        clean = _clean_token(w["word"])
         if clean in HANGING_END_WORDS:
             continue
         gap = (words[i + 1]["start"] - w_end) if (i + 1 < len(words)) else 0.60
-        if (tok and tok[-1] in ".?!।") or gap >= 0.32:
-            pause_candidates.append(w_end)
+        if gap >= 0.28:
+            strong_pauses.append(w_end)
+        elif gap >= 0.16:
+            soft_pauses.append(w_end)
 
-    if pause_candidates:
-        best = min(pause_candidates, key=lambda t: abs(t - target_dur))
-        return round(min(max_file_dur, best + 0.40), 2)
+    chosen_pool = strong_pauses or soft_pauses
+    if chosen_pool:
+        best = min(chosen_pool, key=lambda t: abs(t - target_dur))
+        return _snap_end_in_gap(best, words, max_file_dur)
 
     return round(min(max_file_dur, target_dur), 2)
 
@@ -1208,8 +1303,14 @@ def transcribe_and_snap_clip(
         raw_words = sanitize_word_timestamps(res.get("words", []))
         raw_segs = res.get("segments", [])
 
-        clean_end = _find_clean_sentence_end(raw_segs, raw_words, target_dur, file_dur)
-        snapped_words = [w for w in raw_words if w["start"] < clean_end - 0.08]
+        clean_end = _find_clean_sentence_end(
+            raw_segs,
+            raw_words,
+            target_dur,
+            file_dur,
+            allow_llm_end=(engine_mode != "local_gpu"),
+        )
+        snapped_words = [w for w in raw_words if w["start"] < clean_end - 0.10 and w["end"] <= clean_end + 0.04]
         final_words = convert_words_language(snapped_words, caption_lang=caption_lang)
         return {"words": final_words, "clean_end": clean_end, "asr_engine": res.get("engine", "")}
     finally:
@@ -1314,6 +1415,67 @@ def _extend_past_hanging_ending(
     return end_id
 
 
+def _split_long_segments_into_clauses(
+    segments: List[Dict[str, Any]],
+    words: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Break giant 15-40s ASR blocks into clean 2-6s clauses using word punctuation/pauses
+    so Phase-1 LLM sees true sentence/climax boundaries instead of mid-sentence blobs.
+    """
+    if not segments or not words:
+        return segments
+
+    refined: List[Dict[str, Any]] = []
+    w_idx = 0
+    n_w = len(words)
+
+    for seg in segments:
+        s_st = float(seg.get("start", 0.0))
+        s_en = float(seg.get("end", s_st))
+        if (s_en - s_st) <= 7.0:
+            refined.append(seg)
+            continue
+
+        while w_idx < n_w and float(words[w_idx]["end"]) < s_st - 0.1:
+            w_idx += 1
+        j = w_idx
+        seg_words: List[Dict[str, Any]] = []
+        while j < n_w and float(words[j]["start"]) <= s_en + 0.1:
+            seg_words.append(words[j])
+            j += 1
+
+        if len(seg_words) < 6:
+            refined.append(seg)
+            continue
+
+        cur: List[Dict[str, Any]] = []
+        for idx, sw in enumerate(seg_words):
+            cur.append(sw)
+            tok = str(sw["word"]).strip()
+            clean = _clean_token(tok)
+            gap = (float(seg_words[idx + 1]["start"]) - float(sw["end"])) if idx + 1 < len(seg_words) else 0.5
+            span = float(sw["end"]) - float(cur[0]["start"])
+            has_term = bool(tok and tok[-1] in ".?!।…")
+            should_split = (
+                has_term
+                or (gap >= 0.26 and span >= 2.2 and clean not in HANGING_END_WORDS)
+                or (span >= 5.5 and gap >= 0.14 and clean not in HANGING_END_WORDS)
+                or (span >= 6.8 and clean not in HANGING_END_WORDS)
+            )
+            if should_split or (idx + 1 == len(seg_words)):
+                txt = " ".join(str(x["word"]).strip() for x in cur).strip()
+                if txt:
+                    refined.append({
+                        "start": round(float(cur[0]["start"]), 2),
+                        "end": round(float(cur[-1]["end"]), 2),
+                        "text": txt,
+                    })
+                cur = []
+
+    return refined or segments
+
+
 def find_viral_highlights(
     transcript: Dict[str, Any],
     energy_curve: List[float],
@@ -1332,7 +1494,8 @@ def find_viral_highlights(
     pause_times: Optional[List[float]] = None,
     presence_per_sec: Optional[List[float]] = None,
 ) -> List[Dict[str, Any]]:
-    segments = transcript.get("segments") or []
+    words = transcript.get("words") or []
+    segments = _split_long_segments_into_clauses(transcript.get("segments") or [], words)
 
     if duration < min_dur + 5:
         min_dur = max(12, int(duration * 0.45))
@@ -1355,11 +1518,13 @@ def find_viral_highlights(
 
         system_prompt = (
             "You are an elite viral Instagram Reels / TikTok / YouTube Shorts director. "
-            "Every clip MUST deliver a COMPLETE high-retention arc: "
-            "(1) Scroll-stopping Hook -> (2) Rising tension / emotion -> (3) Clear Payoff or Cliffhanger. "
-            "Never cut mid-sentence. Return ONLY valid JSON."
+            "Every clip MUST deliver a COMPLETE narrative arc with an undeniable ending climax: "
+            "(1) Scroll-stopping Hook -> (2) Rising tension / explanation -> (3) Satisfying Climax, Punchline, Answer, or Verdict right at the end. "
+            "You may flexibly adjust clip duration around the target range so it NEVER cuts mid-sentence or before the payoff. Return ONLY valid JSON."
         )
 
+        flex_min = max(18, min_dur - 6)
+        flex_max = min(75, max_dur + 12)
         user_prompt = f"""{title_hint}VIDEO TYPE: {video_type}
 TARGET CLIP STYLE: {goal_instruction}
 TOTAL LENGTH: {duration:.1f}s
@@ -1367,11 +1532,12 @@ TOTAL LENGTH: {duration:.1f}s
 Read the numbered transcript segments ([#ID | start-end | E:score]) carefully and select the TOP {num_clips} non-overlapping viral clips.
 
 STRICT QUALITY RULES:
-1. Pick exact integer "start_id" and "end_id" from [#ID] tags so each clip is {min_dur} to {max_dur} seconds long.
-2. NEVER pick random setup exposition without a twist, reaction, or payoff inside the clip.
-3. NEVER end mid-sentence. End RIGHT AFTER a punchline, reveal, or complete dramatic statement.
-4. "hook_title" MUST be punchy ENGLISH, 3 to 5 words MAX, ALL CAPS.
-5. Write "social_caption": a punchy 1-line Instagram/TikTok caption with 4 viral hashtags.
+1. Pick exact integer "start_id" and "end_id" from [#ID] tags (~{min_dur}-{max_dur}s preferred, flexibly {flex_min}-{flex_max}s if needed to finish the climax cleanly!).
+2. NEVER start "start_id" mid-sentence — start cleanly at a fresh sentence, question, or hook!
+3. NEVER pick random middle setup without its twist, conclusion, or takeaway actually spoken inside [start_id..end_id].
+4. THE ENDING IS EVERYTHING: ALWAYS end "end_id" RIGHT AFTER a complete punchline, verdict, answer, or emotional peak that actually exists at that [#ID]. NEVER end mid-sentence or on an unfinished setup ("so...", "because...", "and...", "when...", "चाहे...", "कि...", "लेकिन जब...").
+5. "hook_title" MUST be punchy ENGLISH, 3 to 5 words MAX, ALL CAPS.
+6. Write "social_caption": a punchy 1-line Instagram/TikTok caption with 4 viral hashtags.
 
 Return strictly this JSON:
 {{
@@ -1482,7 +1648,12 @@ NUMBERED TRANSCRIPT:
             while (raw_end - raw_start) < min_dur and e_i + 1 < len(segments):
                 e_i += 1
                 raw_end = float(segments[e_i]["end"])
-            while (raw_end - raw_start) > max_dur + 18 and e_i > s_i:
+            while (raw_end - raw_start) < max(18, min_dur - 4) and s_i > 0:
+                s_i -= 1
+                raw_start = float(segments[s_i]["start"])
+            e_i = _extend_past_hanging_ending(segments, s_i, e_i, max_dur=max_dur + 8)
+            raw_end = float(segments[e_i]["end"])
+            while (raw_end - raw_start) > max_dur + 20 and e_i > s_i:
                 e_i -= 1
                 raw_end = float(segments[e_i]["end"])
             start = max(0.0, round(raw_start - 0.28, 2))
@@ -1688,7 +1859,7 @@ def analyze_video(
         if start_offset <= 0.0 and _is_url(source):
             start_offset = _parse_url_timestamp(source)
 
-        scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (180 if _is_url(source) else None)
+        scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (220 if _is_url(source) else None)
         log("Extracting 16 kHz mono audio & Silero VAD profile...", 0.25)
         t0 = time.perf_counter()
         prefetched_audio_url = (
