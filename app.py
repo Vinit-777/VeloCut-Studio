@@ -29,6 +29,8 @@ from yt_auth import (
 try:
     if "GROQ_API_KEY" in st.secrets:
         os.environ["GROQ_API_KEY"] = st.secrets["GROQ_API_KEY"]
+    if "GEMINI_API_KEY" in st.secrets:
+        os.environ["GEMINI_API_KEY"] = st.secrets["GEMINI_API_KEY"]
     if "YOUTUBE_COOKIES" in st.secrets:
         save_and_sanitize_cookies(st.secrets["YOUTUBE_COOKIES"], Path("cookies.txt"))
 except Exception:
@@ -38,6 +40,7 @@ for _dir in ("temp", "outputs", "assets", "assets/fonts", "assets/emojis", "asse
     Path(_dir).mkdir(parents=True, exist_ok=True)
 
 from audio_ai import analyze_video
+from hybrid_ai import detect_hybrid_capabilities
 from marketing_ai import (
     extract_thumbnail_frame,
     generate_social_suite,
@@ -123,6 +126,7 @@ class BackgroundPreRenderer:
                     direct_mp4=cfg_copy.get("direct_mp4"),
                     http_headers=cfg_copy.get("http_headers"),
                     video_title=cfg_copy.get("video_title", ""),
+                    engine_mode=cfg_copy.get("engine_mode", "auto"),
                 )
                 with self._lock:
                     self._jobs[key]["status"] = "done"
@@ -147,8 +151,14 @@ def _cached_nvenc_check() -> bool:
     return check_nvenc_available()
 
 
+@st.cache_resource(max_entries=1)
+def _cached_hybrid_probe() -> Dict[str, Any]:
+    return detect_hybrid_capabilities()
+
+
 pool = get_prerender_pool()
 nvenc_ok = _cached_nvenc_check()
+hybrid_hw = _cached_hybrid_probe()
 
 
 # =============================================================================
@@ -455,8 +465,9 @@ def _cache_path_for(
     max_dur: int,
     num_clips: int,
     start_offset: float = 0.0,
+    engine_mode: str = "auto",
 ) -> Path:
-    key_str = f"clippulse_v5|{source}|{video_type}|{clip_goal}|{fast_heatmap}|{min_dur}|{max_dur}|{num_clips}|{int(start_offset)}"
+    key_str = f"clippulse_v6|{source}|{video_type}|{clip_goal}|{fast_heatmap}|{min_dur}|{max_dur}|{num_clips}|{int(start_offset)}|{engine_mode}"
     digest = hashlib.md5(key_str.encode("utf-8")).hexdigest()[:12]
     return Path("temp") / f"analysis_cache_{digest}.json"
 
@@ -557,6 +568,7 @@ def _render_clip_with_live_timing(
         http_headers=cfg.get("http_headers"),
         video_title=cfg.get("video_title", ""),
         progress_cb=_pcb,
+        engine_mode=cfg.get("engine_mode", "auto"),
     )
     if pbar is None:
         local_pbar.empty()
@@ -636,6 +648,20 @@ with st.sidebar:
     if max_clips is None:
         max_clips = 3
 
+    engine_map = {
+        "Auto Hybrid (Best speed & accuracy)": "auto",
+        "Local GPU + ML (Silero VAD + LightGBM)": "local_gpu",
+        "Cloud Fast API (Groq / Gemini)": "cloud",
+    }
+    engine_label = st.selectbox(
+        "AI processing engine",
+        list(engine_map.keys()),
+        index=0,
+        key="sb_engine_mode",
+        help="Auto Hybrid combines local trained ML + Silero VAD + RTX GPU with Groq/Gemini fallback.",
+    )
+    engine_mode = engine_map[engine_label]
+
     effects_exp = st.expander("Clip effects & audio", expanded=False, icon=":material/tune:")
     with effects_exp:
         trans_map = {
@@ -670,26 +696,42 @@ with st.sidebar:
             bg_music_path = str(bg_save)
 
     groq_cur = os.environ.get("GROQ_API_KEY", "").strip()
+    gemini_cur = os.environ.get("GEMINI_API_KEY", "").strip()
     is_groq_ready = groq_cur.startswith("gsk_") and len(groq_cur) > 20
+    is_gemini_ready = len(gemini_cur) > 16
     cookies_cand = resolve_cookies_path()
     has_cookies = cookies_cand is not None and cookies_cand.exists() and is_valid_cookie_file(cookies_cand)
 
     with st.container(horizontal=True):
-        st.badge("Groq AI OK" if is_groq_ready else "Groq key needed", color="green" if is_groq_ready else "orange")
+        st.badge("Groq OK" if is_groq_ready else "Groq needed", color="green" if is_groq_ready else "orange")
+        if is_gemini_ready:
+            st.badge("Gemini OK", color="green")
         st.badge("YT cookies" if has_cookies else "Direct YT", color="blue" if has_cookies else "gray")
 
-    auth_exp = st.expander("API key & YouTube cookies", expanded=False, icon=":material/key:")
+    auth_exp = st.expander("API keys & YouTube cookies", expanded=False, icon=":material/key:")
     with auth_exp:
         entered_groq = st.text_input(
             "Groq API key",
             value=groq_cur,
             type="password",
             placeholder="gsk_...",
-            help="Free key from console.groq.com for Whisper & highlight selection.",
+            help="Primary cloud Whisper-v3-Turbo & LLM key from console.groq.com.",
             key="groq_key_input",
         )
         if entered_groq.strip() and entered_groq.strip() != groq_cur:
             os.environ["GROQ_API_KEY"] = entered_groq.strip()
+            st.rerun()
+
+        entered_gemini = st.text_input(
+            "Gemini API key (optional fallback)",
+            value=gemini_cur,
+            type="password",
+            placeholder="AIza...",
+            help="Optional Google AI Studio key used automatically as LLM fallback if Groq rate-limits.",
+            key="gemini_key_input",
+        )
+        if entered_gemini.strip() and entered_gemini.strip() != gemini_cur:
+            os.environ["GEMINI_API_KEY"] = entered_gemini.strip()
             st.rerun()
 
         uploaded_cookie = st.file_uploader("Upload cookies.txt (Netscape)", type=["txt"], key="cookie_uploader")
@@ -729,7 +771,11 @@ with hdr_left:
 with hdr_right:
     with st.container(horizontal=True, horizontal_alignment="right"):
         st.badge("NVIDIA NVENC GPU" if nvenc_ok else "CPU Mode", icon=":material/memory:", color="green" if nvenc_ok else "blue")
-        st.badge("Whisper + Story AI", icon=":material/auto_awesome:", color="violet")
+        st.badge(
+            "Hybrid LightGBM + VAD" if hybrid_hw.get("ml_ranker_ok") else "Hybrid AI",
+            icon=":material/auto_awesome:",
+            color="violet",
+        )
 
 tab_studio, tab_styles, tab_overview = st.tabs(
     [
@@ -904,6 +950,7 @@ if tab_studio.open:
             "audio_polish": audio_polish,
             "outro_text": outro_text.strip() or "WATCH FULL VIDEO",
             "bg_music_path": bg_music_path,
+            "engine_mode": engine_mode,
         }
 
         # Execute full Phase 1 + Phase 2 with live updating progress & real elapsed clock
@@ -927,6 +974,7 @@ if tab_studio.open:
                     max_dur,
                     int(max_clips),
                     start_offset=active_offset,
+                    engine_mode=engine_mode,
                 )
                 loaded_from_cache = False
                 if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 3600:
@@ -964,6 +1012,7 @@ if tab_studio.open:
                             status_cb=_p1_status,
                             progress_cb=_p1_prog,
                             start_offset=active_offset,
+                            engine_mode=engine_mode,
                         )
                         result = _ensure_fallback_clips(result, source_to_run, min_dur, max_dur, num_clips=int(max_clips))
                         st.session_state.analysis = result
@@ -1058,19 +1107,22 @@ if tab_studio.open:
                         total_elapsed = round(time.time() - start_ts, 2)
                         p1_t = st.session_state.analysis.get("timings") or {}
                         p2_t = info.get("timings") or {}
+                        p2_sync_cv = float(
+                            p2_t.get(
+                                "parallel_sync_cv_s",
+                                max(float(p2_t.get("word_sync_s", 0.0)), float(p2_t.get("face_track_s", 0.0))),
+                            )
+                        )
                         st.session_state.generation_timings = {
                             "total_s": total_elapsed,
-                            "analysis_s": round(
-                                float(p1_t.get("phase1_total_s", 0.0)) + float(p2_t.get("word_sync_s", 0.0)),
-                                2,
-                            ),
-                            "slice_s": round(
+                            "analysis_s": round(float(p1_t.get("phase1_total_s", 0.0)), 2),
+                            "slice_s": round(p2_sync_cv, 2),
+                            "render_s": round(
                                 float(p2_t.get("clip_fetch_s", 0.0))
-                                + float(p2_t.get("face_track_s", 0.0))
-                                + float(p2_t.get("overlay_prep_s", 0.0)),
+                                + float(p2_t.get("overlay_prep_s", 0.0))
+                                + float(p2_t.get("render_s", 0.0)),
                                 2,
                             ),
-                            "render_s": round(float(p2_t.get("render_s", 0.0)), 2),
                             "encoder": info.get("encoder", ""),
                             "discovery": st.session_state.analysis.get("discovery_mode", "AI Pipeline"),
                         }
@@ -1105,9 +1157,9 @@ if tab_studio.open:
             if t_summary:
                 m_cols = st.columns(4)
                 m_cols[0].metric("Total first clip time", f"{t_summary['total_s']}s", border=True, height="stretch")
-                m_cols[1].metric("Highlight & speech AI", f"{t_summary['analysis_s']}s", border=True, height="stretch")
-                m_cols[2].metric("Slice & face tracking", f"{t_summary['slice_s']}s", border=True, height="stretch")
-                m_cols[3].metric("9:16 render & export", f"{t_summary['render_s']}s", border=True, height="stretch")
+                m_cols[1].metric("Highlight & VAD scan", f"{t_summary['analysis_s']}s", border=True, height="stretch")
+                m_cols[2].metric("Parallel speech & CV", f"{t_summary['slice_s']}s", border=True, height="stretch")
+                m_cols[3].metric("Slice & 9:16 render", f"{t_summary['render_s']}s", border=True, height="stretch")
                 st.caption(f"Engine: {t_summary['encoder']} · Discovery: {t_summary['discovery']}")
 
             st.subheader(f"Generated clips ({shown_count} of {len(clips)})", icon=":material/video_library:")
@@ -1156,11 +1208,14 @@ if tab_studio.open:
                             st.markdown(f"### Clip #{rank}")
                             st.badge(f"{_fmt_ts(clip['start'])} – {_fmt_ts(clip['end'])} ({int(round(clip['duration']))}s)", color="blue")
                             st.badge(f"Score: {clip.get('virality_score', 90)}/100", icon=":material/trending_up:", color="green")
+                            if clip.get("vad_speech_pct") is not None:
+                                st.badge(f"VAD speech: {clip['vad_speech_pct']}%", color="violet")
 
-                        sc1, sc2, sc3 = st.columns(3)
+                        sc1, sc2, sc3, sc4 = st.columns(4)
                         sc1.metric("Hook", f"{int(round(clip.get('hook_score', 90)))}%", border=True)
                         sc2.metric("Story flow", f"{int(round(clip.get('coherence_score', 90)))}%", border=True)
                         sc3.metric("Audio peak", f"{int(round(clip.get('audio_energy_score', 88)))}%", border=True)
+                        sc4.metric("LightGBM ML", f"{int(round(clip.get('ml_score', clip.get('virality_score', 86))))}%", border=True)
 
                         edited_title = st.text_input(
                             "Opening card headline",
@@ -1410,38 +1465,70 @@ if tab_styles.open:
 
 
 # =============================================================================
-# TAB 3: PROJECT OVERVIEW (COLLEGE VIVA & ARCHITECTURE)
+# TAB 3: PROJECT OVERVIEW (HYBRID ARCHITECTURE & ML BENCHMARKS)
 # =============================================================================
 if tab_overview.open:
     with tab_overview:
-        st.subheader("System architecture & technical overview", icon=":material/architecture:")
+        st.subheader("Hybrid AI architecture & technical benchmarks", icon=":material/architecture:")
         st.write(
-            "ClipPulse is an end-to-end automated video editor and short-form clipping pipeline "
-            "built in Python & Streamlit for regular videos, multi-hour movies, lectures, and livestreams."
+            "ClipPulse combines lightweight local neural & gradient-boosted ML models "
+            "(Silero VAD v5 ONNX, MediaPipe BlazeFace + lip-motion active speaker tracking, "
+            "LightGBM Virality Ranker, CUDA faster-whisper) with cloud LPU LLMs (Groq + Google Gemini fallback)."
         )
 
-        st.markdown("#### Four-stage processing pipeline")
+        st.markdown("#### Four-stage hybrid processing pipeline")
         with st.grid(4, gap="medium"):
             stages = [
-                ("1. Selective fetch", "Uses yt-dlp + FFmpeg HTTP byte-range seeking (`-ss`) and Netscape cookies to slice target moments without downloading multi-GB files."),
-                ("2. Highlight & cut AI", "Combines YouTube replay heatmaps, 16 kHz RMS vocal peaks, Groq Whisper-v3 timestamps, and hanging-word guards for clean sentence endings."),
-                ("3. Corner webcam & 6 modes", "MediaPipe BlazeFace scans the 4 outer corners while blocking central NPC/movie faces, alongside 5 other layouts for talks & lectures."),
-                ("4. Hinglish & export", "Converts Devanagari Hindi to readable Hinglish ('zero tofu'), burns kinetic captions, generates thumbnails, and encodes MP4 clips."),
+                ("1. Selective fetch & VAD", "Streams target slices via yt-dlp/FFmpeg HTTP seeks and profiles speech activity locally with Silero VAD v5 ONNX + 1-4 kHz FFT presence."),
+                ("2. Trained ML + LLM AI", "Pre-scores candidate arcs in <0.05s via our trained 16-feature LightGBM Hybrid Ranker, refined by Groq / Gemini story-arc & hanging-word guards."),
+                ("3. Parallel CV & GPU", "Runs speech sync concurrently with BlazeFace corner webcam scanning & mouth-motion active speaker tracking for 6 vertical layouts."),
+                ("4. Hardware encode", "Translates Devanagari to natural Hinglish, renders SIMD composited frames, and encodes MP4 via NVIDIA NVENC GPU (with x264 cloud fallback)."),
             ]
             for s_tit, s_desc in stages:
                 with st.container(border=True, height="stretch"):
                     st.markdown(f"**{s_tit}**")
                     st.caption(s_desc)
 
-        st.markdown("#### Virality score weights")
-        w1, w2, w3 = st.columns(3)
-        w1.metric("Opening hook strength", "45%", delta="First 3s attention", border=True, height="stretch")
-        w2.metric("Story arc coherence", "35%", delta="Setup to payoff", border=True, height="stretch")
-        w3.metric("Audio energy & replays", "20%", delta="RMS + viewer peaks", border=True, height="stretch")
+        bench_data = hybrid_hw.get("benchmark")
+        if bench_data:
+            st.markdown("#### Sweet-spot dataset & 5-fold validation benchmark")
+            ds_info = bench_data.get("dataset_summary", {})
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Labeled windows", str(ds_info.get("total_windows", 0)), border=True, height="stretch")
+            b2.metric("YouTube videos", str(ds_info.get("unique_videos", 0)), border=True, height="stretch")
+            b3.metric("Model size", f"{ds_info.get('model_artifact_kb', 0)} KB", border=True, height="stretch")
+            b4.metric("Validation split", "5-Fold GroupKFold", delta="Zero video leakage", border=True, height="stretch")
 
-        st.markdown("#### Live runtime diagnostics")
+            rows_tbl = bench_data.get("benchmarks") or []
+            if rows_tbl:
+                formatted_rows = [
+                    {
+                        "Model": r["model"],
+                        "ROC-AUC": round(float(r["roc_auc"]), 4),
+                        "F1-Score": round(float(r["f1_score"]), 4),
+                        "Precision@3": round(float(r["precision_at_3"]), 4),
+                        "NDCG@3": round(float(r["ndcg_at_3"]), 4),
+                        "Latency (ms/vid)": round(float(r["infer_ms_per_video"]), 3),
+                    }
+                    for r in rows_tbl
+                ]
+                st.dataframe(formatted_rows, width="stretch", hide_index=True)
+
+            top_feats = bench_data.get("top_features") or []
+            if top_feats:
+                st.caption(
+                    "Top learned signals: "
+                    + " · ".join(f"{tf['feature']} ({tf['importance_pct']}%)" for tf in top_feats[:5])
+                )
+
+        st.markdown("#### Live hybrid runtime diagnostics")
         d1, d2, d3, d4 = st.columns(4)
         d1.metric("Video encoder", "NVENC GPU" if nvenc_ok else "CPU libx264", border=True)
-        d2.metric("Speech & LLM API", "Groq Ready" if is_groq_ready else "Missing Key", border=True)
-        d3.metric("YouTube auth", cookies_cand.name if has_cookies else "Direct IP", border=True)
-        d4.metric("FFmpeg binary", "Available" if shutil.which("ffmpeg") else "Missing", border=True)
+        d2.metric("Local Whisper", hybrid_hw.get("whisper_device_label", "Unavailable"), border=True)
+        d3.metric(
+            "Silero VAD & ML",
+            "Loaded" if (hybrid_hw.get("silero_vad_ok") and hybrid_hw.get("ml_ranker_ok")) else "Fallback",
+            border=True,
+        )
+        llm_lbl = "Groq + Gemini" if (is_groq_ready and is_gemini_ready) else ("Groq Ready" if is_groq_ready else ("Gemini Ready" if is_gemini_ready else "Offline ML"))
+        d4.metric("Cloud LLM + YT", f"{llm_lbl} · {'Cookies' if has_cookies else 'Direct'}", border=True)

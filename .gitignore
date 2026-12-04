@@ -5,6 +5,7 @@ __pycache__/
 .env
 temp/
 outputs/
+datasets/
 assets/sample_orig.mp4
 *.mp3
 *.mkv

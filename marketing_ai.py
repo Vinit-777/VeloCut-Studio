@@ -21,6 +21,11 @@ try:
 except ImportError:
     Groq = None
 
+try:
+    from hybrid_ai import call_hybrid_llm
+except Exception:
+    call_hybrid_llm = None
+
 # =============================================================================
 # 1. FONT UTILITIES & STYLES FOR THUMBNAILS
 # =============================================================================
@@ -342,9 +347,7 @@ def generate_social_suite(transcript_text: str, hook_title: str, video_title: st
     Instagram Reels, TikTok, and LinkedIn. Uses Groq LPU if available, with robust offline fallback.
     """
     api_key = os.getenv("GROQ_API_KEY", "").strip()
-
-    if not api_key or Groq is None:
-        return _generate_offline_captions(transcript_text, hook_title, video_title)
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
 
     prompt = f"""You are a world-class viral short-form social media manager.
 Given this video clip transcript and hook title, generate optimized copy for 4 platforms:
@@ -376,6 +379,20 @@ Generate a valid JSON object matching this exact structure:
   }}
 }}
 Respond ONLY with the JSON object. Do not include markdown codeblocks or extra text."""
+
+    if call_hybrid_llm is not None and (api_key or gemini_key):
+        raw, prov_lbl = call_hybrid_llm(prompt=prompt, json_mode=True, temperature=0.7, fast=True, max_tokens=900)
+        if raw:
+            try:
+                import json
+                data = json.loads(raw)
+                data["source"] = prov_lbl
+                return data
+            except Exception:
+                pass
+
+    if not api_key or Groq is None:
+        return _generate_offline_captions(transcript_text, hook_title, video_title)
 
     try:
         client = Groq(api_key=api_key, timeout=25.0, max_retries=1)

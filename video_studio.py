@@ -1,3 +1,4 @@
+import concurrent.futures
 import os
 import re
 import sys
@@ -194,7 +195,7 @@ def _smart_resize(img: np.ndarray, size: Tuple[int, int]) -> np.ndarray:
     sh, sw = img.shape[:2]
     if tw == sw and th == sh:
         return img
-    interp = cv2.INTER_AREA if (tw < sw or th < sh) else cv2.INTER_CUBIC
+    interp = cv2.INTER_AREA if (tw < sw or th < sh) else cv2.INTER_LINEAR
     return cv2.resize(img, (tw, th), interpolation=interp)
 
 
@@ -923,9 +924,9 @@ def _analyze_shots_and_framing(
         }
 
     if framing_mode == "gameplay_split":
-        # Robust Streamer Webcam Locator (Perimeter Quadrant Scan):
-        # Samples up to 16 frames strictly in the 4 perimeter webcam quadrants.
-        # Ignores central gameplay region (0.38 < x < 0.62) so game cutscenes, NPCs, and car passengers are NEVER mistaken for streamer!
+        # Fast Sequential Streamer Webcam Locator (Perimeter Quadrant Scan):
+        # Grabs up to 8 evenly spaced frames sequentially, scans downscaled outer quadrants,
+        # and ignores central gameplay (0.38 < x < 0.62) so NPCs/cutscenes are never picked.
         detector = _MultiFaceDetector(assets_dir=assets_dir)
         quadrants = {
             "bottom_left":  (0.0, 0.28, 0.38, 0.96),
@@ -935,25 +936,39 @@ def _analyze_shots_and_framing(
         }
         quad_detections: Dict[str, List[Tuple[float, float, float]]] = {k: [] for k in quadrants}
         sampled_frames: List[np.ndarray] = []
-        stride_gp = max(1, total_est // 16)
+        stride_gp = max(1, total_est // 8)
+        sample_targets = set(range(0, total_est, stride_gp)[:8])
 
-        for fi in range(0, total_est, stride_gp):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-            ret, f_test = cap.read()
-            if not ret:
-                break
-            sampled_frames.append(f_test)
-            fh, fw = f_test.shape[:2]
-            for q_name, (x1n, y1n, x2n, y2n) in quadrants.items():
-                qx1, qy1 = int(round(x1n * fw)), int(round(y1n * fh))
-                qx2, qy2 = int(round(x2n * fw)), int(round(y2n * fh))
-                q_crop = f_test[qy1:qy2, qx1:qx2]
-                fcs = detector.detect_faces(q_crop)
-                for fc in fcs:
-                    fx_full = (qx1 + fc[0] * (qx2 - qx1)) / float(fw)
-                    fy_full = (qy1 + fc[1] * (qy2 - qy1)) / float(fh)
-                    fw_full = fc[2] * (qx2 - qx1) / float(fw)
-                    quad_detections[q_name].append((fx_full, fy_full, fw_full))
+        fi = 0
+        max_target = max(sample_targets) if sample_targets else 0
+        while fi <= max_target:
+            if fi in sample_targets:
+                ret, f_test = cap.read()
+                if not ret:
+                    break
+                sampled_frames.append(f_test)
+                fh, fw = f_test.shape[:2]
+                for q_name, (x1n, y1n, x2n, y2n) in quadrants.items():
+                    qx1, qy1 = int(round(x1n * fw)), int(round(y1n * fh))
+                    qx2, qy2 = int(round(x2n * fw)), int(round(y2n * fh))
+                    q_crop = f_test[qy1:qy2, qx1:qx2]
+                    if q_crop.shape[1] > 260:
+                        sc = 260.0 / float(q_crop.shape[1])
+                        q_in = cv2.resize(q_crop, (260, max(32, int(round(q_crop.shape[0] * sc)))), interpolation=cv2.INTER_AREA)
+                    else:
+                        q_in = q_crop
+                    fcs = detector.detect_faces(q_in)
+                    for fc in fcs:
+                        fx_full = (qx1 + fc[0] * (qx2 - qx1)) / float(fw)
+                        fy_full = (qy1 + fc[1] * (qy2 - qy1)) / float(fh)
+                        fw_full = fc[2] * (qx2 - qx1) / float(fw)
+                        quad_detections[q_name].append((fx_full, fy_full, fw_full))
+                if max((len(v) for v in quad_detections.values()), default=0) >= 6:
+                    break
+            else:
+                if not cap.grab():
+                    break
+            fi += 1
 
         max_hits = max((len(v) for v in quad_detections.values()), default=0)
 
@@ -1063,14 +1078,15 @@ def _analyze_shots_and_framing(
 
             saliency_x = _visual_saliency_center_x(frame) if not faces else faces[0][0]
 
+            f_pair = two_faces or (sorted(faces[:2], key=lambda t: t[0]) if (framing_mode == "full_fill" and len(faces) >= 2) else None)
             samples.append({
                 "frame": frame_idx,
                 "is_cut": is_cut,
                 "faces": faces,
                 "two_faces": two_faces,
                 "saliency_x": saliency_x,
-                "l_patch": _mouth_patch(frame, two_faces[0]) if two_faces else None,
-                "r_patch": _mouth_patch(frame, two_faces[1]) if two_faces else None,
+                "l_patch": _mouth_patch(frame, f_pair[0]) if f_pair else None,
+                "r_patch": _mouth_patch(frame, f_pair[1]) if f_pair else None,
             })
         frame_idx += 1
 
@@ -1177,9 +1193,32 @@ def _analyze_shots_and_framing(
                 all_shot_faces = [fc for x in any_s for fc in x["faces"]]
                 shot_span_w = (max(fc[0] for fc in all_shot_faces) - min(fc[0] for fc in all_shot_faces)) if all_shot_faces else 0.0
 
-                # If multiple people or wide scene in a landscape video (16:9),
-                # preserve the WHOLE VIDEO so nobody and no context is cut in half!
-                if (has_multi_faces or shot_span_w >= 0.28) and src_w > src_h * 1.15:
+                # Active Speaker Detection when user chooses Auto Speaker Tracking (full_fill)
+                if has_multi_faces and framing_mode == "full_fill" and len(any_s) >= 2:
+                    # Pick face slot (left vs right) with stronger frame-to-frame mouth motion energy
+                    l_diffs, r_diffs = [], []
+                    prev_l, prev_r = None, None
+                    chosen_faces = []
+                    for x in any_s:
+                        fs = sorted(x["faces"], key=lambda fc: fc[0])
+                        if len(fs) >= 2 and x.get("l_patch") is not None and x.get("r_patch") is not None:
+                            lp, rp = x["l_patch"], x["r_patch"]
+                            if prev_l is not None:
+                                l_diffs.append(float(np.mean(np.abs(lp - prev_l))))
+                                r_diffs.append(float(np.mean(np.abs(rp - prev_r))))
+                            prev_l, prev_r = lp, rp
+                            use_right = (np.mean(r_diffs[-3:]) > np.mean(l_diffs[-3:]) * 1.15) if l_diffs else False
+                            chosen_faces.append(fs[1] if use_right else fs[0])
+                        else:
+                            chosen_faces.append(x["faces"][0])
+                    sx = _fill_shot_track(f_s, f_e, o_idx, [f[0] for f in chosen_faces], 0.50)
+                    sy = _fill_shot_track(f_s, f_e, o_idx, [f[1] for f in chosen_faces], 0.38)
+                    sfw = _fill_shot_track(f_s, f_e, o_idx, [f[2] for f in chosen_faces], 0.16)
+                    single_x[f_s:f_e], single_y[f_s:f_e], single_fw[f_s:f_e] = sx, sy, sfw
+                    for f in range(f_s, f_e):
+                        single_bounds[f] = "full"
+                        frame_modes[f] = "single"
+                elif (has_multi_faces or shot_span_w >= 0.28) and src_w > src_h * 1.15 and framing_mode != "full_fill":
                     for f in range(f_s, f_e):
                         single_bounds[f] = "full"
                         frame_modes[f] = "broll_blur"
@@ -1288,11 +1327,11 @@ def _render_full_uncropped_frame(
     """
     src_h, src_w = frame.shape[:2]
 
-    # Soft darkened ambient studio backdrop matching the video's real color palette
-    small_bg = cv2.resize(frame, (120, 214), interpolation=cv2.INTER_AREA)
-    blurred_bg = cv2.GaussianBlur(small_bg, (35, 35), 0)
+    # Soft darkened ambient studio backdrop (integer C++ SIMD multiply, zero float32 alloc)
+    small_bg = cv2.resize(frame, (96, 170), interpolation=cv2.INTER_AREA)
+    blurred_bg = cv2.GaussianBlur(small_bg, (25, 25), 0)
     bg = cv2.resize(blurred_bg, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-    bg = (bg.astype(np.float32) * 0.28).astype(np.uint8)
+    cv2.convertScaleAbs(bg, dst=bg, alpha=0.28)
 
     # Fit 100% of the source video width (or height if vertical source) with ZERO cropping!
     scale = min(out_w / float(max(1, src_w)), (out_h * 0.62) / float(max(1, src_h)))
@@ -1312,12 +1351,12 @@ def _render_full_uncropped_frame(
     for dy, d_a in [(-6, 0.22), (-4, 0.42), (-2, 0.68), (fg_h + 1, 0.68), (fg_h + 3, 0.42), (fg_h + 5, 0.22)]:
         yy = y0 + dy
         if 0 <= yy < out_h:
-            bg[yy, :] = (bg[yy, :].astype(np.float32) * (1.0 - d_a)).astype(np.uint8)
+            cv2.convertScaleAbs(bg[yy : yy + 1, :], dst=bg[yy : yy + 1, :], alpha=(1.0 - d_a))
 
     bg[y0:y1, x0 : x0 + fg_w] = fg
 
     # Clean 2px studio accent border lines above & below the full video
-    acc = (np.array(accent_bgr, dtype=np.float32) * 0.85).astype(np.uint8)
+    acc = (int(accent_bgr[0] * 0.85), int(accent_bgr[1] * 0.85), int(accent_bgr[2] * 0.85))
     if y0 >= 2:
         bg[y0 - 2 : y0, x0 : x0 + fg_w] = acc
     if y1 + 2 <= out_h:
@@ -1353,25 +1392,18 @@ def _render_broll_blur_frame(frame: np.ndarray, out_w: int = 720, out_h: int = 1
     """
     src_h, src_w = frame.shape[:2]
 
-    # Background: scale to cover full vertical canvas
-    bg_scale = max(out_w / float(max(1, src_w)), out_h / float(max(1, src_h)))
-    bg_w = max(out_w, int(round(src_w * bg_scale)))
-    bg_h = max(out_h, int(round(src_h * bg_scale)))
-    bg_full = cv2.resize(frame, (bg_w, bg_h), interpolation=cv2.INTER_LINEAR)
-
-    # Center-crop to 9:16 (out_w x out_h)
-    bx0 = max(0, (bg_w - out_w) // 2)
-    by0 = max(0, (bg_h - out_h) // 2)
-    bg_crop = bg_full[by0 : by0 + out_h, bx0 : bx0 + out_w]
-    if bg_crop.shape[0] != out_h or bg_crop.shape[1] != out_w:
-        bg_crop = cv2.resize(bg_crop, (out_w, out_h))
-
-    # Downscale-blur-upscale for silky aesthetic Gaussian blur with high FPS
-    small_bg = cv2.resize(bg_crop, (120, 214), interpolation=cv2.INTER_AREA)
-    blurred_small = cv2.GaussianBlur(small_bg, (25, 25), 0)
+    # Downscale-blur-upscale directly from source crop (skips redundant full-canvas resize before blur!)
+    ch = src_h
+    cw = max(16, int(round(src_h * (out_w / float(out_h)))))
+    if cw <= src_w:
+        bx0 = (src_w - cw) // 2
+        bg_src = frame[:, bx0 : bx0 + cw]
+    else:
+        bg_src = frame
+    small_bg = cv2.resize(bg_src, (96, 170), interpolation=cv2.INTER_AREA)
+    blurred_small = cv2.GaussianBlur(small_bg, (21, 21), 0)
     canvas = cv2.resize(blurred_small, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
-    # Dim background to 42% luminance so the center video, captions, and title card pop with great contrast
-    canvas = (canvas.astype(np.float32) * 0.42).astype(np.uint8)
+    cv2.convertScaleAbs(canvas, dst=canvas, alpha=0.42)
 
     # Foreground: 100% full uncropped width
     scale = min(out_w / float(max(1, src_w)), (out_h * 0.65) / float(max(1, src_h)))
@@ -1390,7 +1422,7 @@ def _render_broll_blur_frame(frame: np.ndarray, out_w: int = 720, out_h: int = 1
     for dy, d_a in [(-8, 0.18), (-6, 0.32), (-4, 0.52), (-2, 0.74), (fg_h + 1, 0.74), (fg_h + 3, 0.52), (fg_h + 5, 0.32), (fg_h + 7, 0.18)]:
         yy = fy0 + dy
         if 0 <= yy < out_h:
-            canvas[yy, :] = (canvas[yy, :].astype(np.float32) * (1.0 - d_a)).astype(np.uint8)
+            cv2.convertScaleAbs(canvas[yy : yy + 1, :], dst=canvas[yy : yy + 1, :], alpha=(1.0 - d_a))
 
     canvas[fy0:fy1, fx0 : fx0 + fg_w] = fg
 
@@ -1834,59 +1866,7 @@ def render_viral_reel(
     )
     timings["clip_fetch_s"] = round(time.perf_counter() - t0, 2)
 
-    # 2. Fast word-level Whisper sync + exact sentence-end snapping
-    clip_words = clip_data.get("words", [])
-    snapped_dur = target_dur
-    updated_meta: Dict[str, str] = {}
-
-    if show_captions or clip_data.get("needs_word_sync") or clip_data.get("needs_title_from_clip"):
-        prog(0.26, f"Step 2/4: Syncing {caption_lang.title()} word captions...")
-        t0 = time.perf_counter()
-        if clip_data.get("needs_word_sync") or not clip_words:
-            log(f"Syncing {caption_lang.title()} captions & snapping to clean sentence end...")
-            try:
-                sync_res = transcribe_and_snap_clip(
-                    seg_path, target_dur=target_dur, caption_lang=caption_lang, temp_dir=temp_dir
-                )
-                clip_words = sync_res["words"]
-                snapped_dur = sync_res["clean_end"]
-                clip_data["words"] = clip_words
-                clip_data["needs_word_sync"] = False
-            except Exception:
-                clip_words = clip_words or []
-        else:
-            # Re-zero timestamps if they reference absolute full-video timestamps
-            if clip_words and clip_words[0].get("start", 0) > 4.0 and clip_words[0].get("start", 0) >= float(clip_data.get("start", 0)) - 1.5:
-                c_start = float(clip_data.get("start", 0))
-                clip_words = [
-                    {
-                        "word": w["word"],
-                        "start": max(0.0, round(float(w["start"]) - c_start, 3)),
-                        "end": max(0.05, round(float(w["end"]) - c_start, 3)),
-                    }
-                    for w in clip_words
-                ]
-            clip_words = convert_words_language(clip_words, caption_lang=caption_lang)
-            clip_data["words"] = clip_words
-            if clip_words:
-                snapped_dur = max(10.0, min(target_dur + 3.0, clip_words[-1]["end"] + 0.40))
-
-        # Auto-generate real Hook Title & Social Caption for instant Heatmap stream clips (~0.4s!)
-        if clip_data.get("needs_title_from_clip") and clip_words:
-            log("Writing viral Hook Title & Hashtags from clip transcript (~0.4s)...")
-            updated_meta = generate_clip_metadata_from_words(clip_words, video_title=video_title)
-            if updated_meta.get("hook_title"):
-                clip_data["hook_title"] = updated_meta["hook_title"]
-            if updated_meta.get("reason"):
-                clip_data["reason"] = updated_meta["reason"]
-            if updated_meta.get("social_caption"):
-                clip_data["social_caption"] = updated_meta["social_caption"]
-            clip_data["needs_title_from_clip"] = False
-
-        timings["word_sync_s"] = round(time.perf_counter() - t0, 2)
-    else:
-        timings["word_sync_s"] = 0.0
-
+    engine_mode = str(kwargs.get("engine_mode", "auto") or "auto")
     cap_probe = cv2.VideoCapture(seg_path)
     probe_fps = cap_probe.get(cv2.CAP_PROP_FPS) or 30.0
     if probe_fps < 5.0 or probe_fps > 60.5:
@@ -1894,20 +1874,84 @@ def render_viral_reel(
     probe_frames = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     probe_h = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap_probe.release()
-    stop_frame = min(probe_frames, max(30, int(round(snapped_dur * probe_fps))))
 
-    # 3. Framing analysis (0.0s instant for full_uncropped / wide_cinematic!)
-    log(f"Framing {probe_h}p → 9:16 layout ({effective_framing})...")
-    prog(0.36, f"Step 3/4: Framing layout ({effective_framing})...")
-    t0 = time.perf_counter()
-    track = _analyze_shots_and_framing(
-        seg_path,
-        framing_mode=effective_framing,
-        video_type=video_type,
-        max_frames=stop_frame,
-        assets_dir=assets_dir,
-    )
-    timings["face_track_s"] = round(time.perf_counter() - t0, 2)
+    # Run Step 2 (Word sync + Hybrid Hook Title) & Step 3 (CV Face / Quadrant Scan) IN PARALLEL!
+    clip_words = clip_data.get("words", [])
+    snapped_dur = target_dur
+    updated_meta: Dict[str, str] = {}
+    need_word_stage = bool(show_captions or clip_data.get("needs_word_sync") or clip_data.get("needs_title_from_clip"))
+
+    def _run_word_stage() -> Tuple[List[Dict[str, Any]], float, Dict[str, str], float]:
+        t_w0 = time.perf_counter()
+        if not need_word_stage:
+            return clip_words, target_dur, {}, 0.0
+        local_words = list(clip_words)
+        local_dur = target_dur
+        local_meta: Dict[str, str] = {}
+        if clip_data.get("needs_word_sync") or not local_words:
+            try:
+                sync_res = transcribe_and_snap_clip(
+                    seg_path,
+                    target_dur=target_dur,
+                    caption_lang=caption_lang,
+                    temp_dir=temp_dir,
+                    engine_mode=engine_mode,
+                )
+                local_words = sync_res["words"]
+                local_dur = sync_res["clean_end"]
+                clip_data["words"] = local_words
+                clip_data["needs_word_sync"] = False
+            except Exception:
+                local_words = local_words or []
+        else:
+            if local_words and local_words[0].get("start", 0) > 4.0 and local_words[0].get("start", 0) >= float(clip_data.get("start", 0)) - 1.5:
+                c_start = float(clip_data.get("start", 0))
+                local_words = [
+                    {
+                        "word": w["word"],
+                        "start": max(0.0, round(float(w["start"]) - c_start, 3)),
+                        "end": max(0.05, round(float(w["end"]) - c_start, 3)),
+                    }
+                    for w in local_words
+                ]
+            local_words = convert_words_language(local_words, caption_lang=caption_lang)
+            clip_data["words"] = local_words
+            if local_words:
+                local_dur = max(10.0, min(target_dur + 3.0, local_words[-1]["end"] + 0.40))
+
+        if clip_data.get("needs_title_from_clip") and local_words:
+            local_meta = generate_clip_metadata_from_words(local_words, video_title=video_title)
+            if local_meta.get("hook_title"):
+                clip_data["hook_title"] = local_meta["hook_title"]
+            if local_meta.get("reason"):
+                clip_data["reason"] = local_meta["reason"]
+            if local_meta.get("social_caption"):
+                clip_data["social_caption"] = local_meta["social_caption"]
+            clip_data["needs_title_from_clip"] = False
+        return local_words, local_dur, local_meta, round(time.perf_counter() - t_w0, 2)
+
+    def _run_cv_stage() -> Tuple[Dict[str, Any], float]:
+        t_c0 = time.perf_counter()
+        tr = _analyze_shots_and_framing(
+            seg_path,
+            framing_mode=effective_framing,
+            video_type=video_type,
+            max_frames=probe_frames,
+            assets_dir=assets_dir,
+        )
+        return tr, round(time.perf_counter() - t_c0, 2)
+
+    log(f"Syncing {caption_lang.title()} speech & scanning {probe_h}p layout in parallel...")
+    prog(0.28, "Step 2-3/4: Parallel speech sync & face tracking...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as stage_pool:
+        f_word = stage_pool.submit(_run_word_stage)
+        f_cv = stage_pool.submit(_run_cv_stage)
+        clip_words, snapped_dur, updated_meta, word_s = f_word.result()
+        track, face_s = f_cv.result()
+
+    timings["word_sync_s"] = word_s
+    timings["face_track_s"] = face_s
+    stop_frame = min(probe_frames, max(30, int(round(snapped_dur * probe_fps))))
 
     fps = track["fps"]
     if fps < 5.0 or fps > 60.5:
@@ -2216,23 +2260,22 @@ def render_viral_reel(
                         scale=e_scale, opacity=cap_opacity,
                     )
 
-            # Silky clean brightness fade-in (first 0.25s)
+            # Silky clean brightness fade-in (first 0.25s) using fast OpenCV C++ SIMD
             if t_sec < 0.25:
                 in_a = _smootherstep(t_sec / 0.25)
-                out_frame = (out_frame.astype(np.float32) * in_a).astype(np.uint8)
+                cv2.convertScaleAbs(out_frame, dst=out_frame, alpha=in_a)
 
             if show_progress_bar:
                 bar_w = int(out_w * min(1.0, t_sec / actual_dur))
                 bar_a = 1.0 - pre_outro_p
                 if bar_a > 0.02:
-                    bg_bar = out_frame[out_h - 10 : out_h, :].astype(np.float32)
-                    out_frame[out_h - 10 : out_h, :] = np.clip(bg_bar * (1.0 - 0.8 * bar_a), 0, 255).astype(np.uint8)
+                    strip = out_frame[out_h - 10 : out_h, :]
+                    cv2.convertScaleAbs(strip, dst=strip, alpha=max(0.15, 1.0 - 0.8 * bar_a))
                     if bar_w > 0:
-                        fg_bar = out_frame[out_h - 10 : out_h, 0:bar_w].astype(np.float32)
-                        col = np.array(accent_bgr, dtype=np.float32)
-                        out_frame[out_h - 10 : out_h, 0:bar_w] = np.clip(
-                            col * bar_a + fg_bar * (1.0 - bar_a), 0, 255
-                        ).astype(np.uint8)
+                        fg_strip = out_frame[out_h - 10 : out_h, 0:bar_w]
+                        col_block = np.empty_like(fg_strip)
+                        col_block[:, :] = accent_bgr
+                        cv2.addWeighted(col_block, bar_a, fg_strip, 1.0 - bar_a, 0.0, dst=fg_strip)
 
             proc.stdin.write(out_frame.tobytes())
             idx += 1
@@ -2255,7 +2298,7 @@ def render_viral_reel(
                 if is_still_static:
                     # Rock-steady frame that smoothly dims & fades out (zero zoom wobble!)
                     dim = 0.82 - 0.62 * _smootherstep(min(1.0, p / 0.48))
-                    tail_frame = (last_clean_frame.astype(np.float32) * dim).astype(np.uint8)
+                    tail_frame = cv2.convertScaleAbs(last_clean_frame, alpha=dim)
                 else:
                     s_blur = _smootherstep(min(1.0, p / 0.45))
                     z_out = 1.05 - 0.05 * _smootherstep(p)
@@ -2267,7 +2310,7 @@ def render_viral_reel(
                     )
                     zoomed = _smart_resize(base_blend[zy : zy + zh, zx : zx + zw], (out_w, out_h))
                     dim = 0.84 - 0.62 * _smootherstep(min(1.0, p / 0.48))
-                    tail_frame = (zoomed.astype(np.float32) * dim).astype(np.uint8)
+                    tail_frame = cv2.convertScaleAbs(zoomed, alpha=dim)
 
                 if outro_layer is not None:
                     cta_in = _smootherstep(min(1.0, p / 0.34))
@@ -2279,7 +2322,7 @@ def render_viral_reel(
 
                 if p > 0.68:
                     fade_black = 1.0 - _smootherstep((p - 0.68) / 0.32)
-                    tail_frame = (tail_frame.astype(np.float32) * fade_black).astype(np.uint8)
+                    cv2.convertScaleAbs(tail_frame, dst=tail_frame, alpha=fade_black)
 
                 proc.stdin.write(tail_frame.tobytes())
 
@@ -2300,6 +2343,7 @@ def render_viral_reel(
 
     prog(1.0, "HQ Reel complete!")
     timings["render_s"] = round(time.perf_counter() - t0, 2)
+    timings["parallel_sync_cv_s"] = round(max(float(timings.get("word_sync_s", 0.0)), float(timings.get("face_track_s", 0.0))), 2)
     timings["phase2_total_s"] = round(time.perf_counter() - t_start, 2)
 
     try:

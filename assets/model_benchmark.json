@@ -1,0 +1,85 @@
+{
+  "dataset_summary": {
+    "total_windows": 2127,
+    "unique_videos": 21,
+    "positive_ratio": 0.315,
+    "sources": {
+      "Spoken Creator Talks, TED & Podcasts (Audio + Silero VAD + Transcript -> Most-Replayed GT)": {
+        "videos": 21,
+        "windows": 2127
+      }
+    },
+    "corpus_csv_mb": 0.38,
+    "model_artifact_kb": 35.5
+  },
+  "validation_split": "5-Fold GroupKFold grouped strictly by video_id (within-video Z-normalized, zero label leakage)",
+  "benchmarks": [
+    {
+      "roc_auc": 0.47,
+      "f1_score": 0.3617,
+      "precision_at_3": 0.3175,
+      "ndcg_at_3": 0.3051,
+      "model": "RMS Energy Heuristic (Baseline)",
+      "infer_ms_per_video": 0.002
+    },
+    {
+      "roc_auc": 0.5587,
+      "f1_score": 0.4368,
+      "precision_at_3": 0.381,
+      "ndcg_at_3": 0.3698,
+      "model": "Logistic Regression (Z)",
+      "infer_ms_per_video": 0.021
+    },
+    {
+      "roc_auc": 0.5826,
+      "f1_score": 0.413,
+      "precision_at_3": 0.381,
+      "ndcg_at_3": 0.3756,
+      "model": "Random Forest (Z, 180 trees)",
+      "infer_ms_per_video": 4.759
+    },
+    {
+      "roc_auc": 0.605,
+      "f1_score": 0.4515,
+      "precision_at_3": 0.4603,
+      "ndcg_at_3": 0.4874,
+      "model": "ClipPulse LightGBM Hybrid Ranker",
+      "infer_ms_per_video": 0.148
+    }
+  ],
+  "top_features": [
+    {
+      "feature": "rel_center",
+      "importance_pct": 34.74
+    },
+    {
+      "feature": "speech_density_vad_z",
+      "importance_pct": 13.47
+    },
+    {
+      "feature": "energy_contrast",
+      "importance_pct": 8.28
+    },
+    {
+      "feature": "wpm_z",
+      "importance_pct": 7.47
+    },
+    {
+      "feature": "rms_peak_z",
+      "importance_pct": 6.01
+    },
+    {
+      "feature": "question_rate_z",
+      "importance_pct": 5.68
+    },
+    {
+      "feature": "hook_lexicon_score_z",
+      "importance_pct": 5.36
+    },
+    {
+      "feature": "rms_std_z",
+      "importance_pct": 5.03
+    }
+  ],
+  "training_wall_s": 325.83
+}

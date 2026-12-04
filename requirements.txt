@@ -1,9 +1,14 @@
 streamlit>=1.67.0
 groq
+google-genai
 yt-dlp[default]>=2026.11.23
 opencv-python-headless
 mediapipe
 numpy
+scikit-learn
+lightgbm
+onnxruntime
+joblib
 plotly
 pillow
 python-dotenv

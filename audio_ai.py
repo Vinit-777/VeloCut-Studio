@@ -14,6 +14,17 @@ import numpy as np
 from dotenv import load_dotenv
 from groq import Groq
 
+from hybrid_ai import (
+    analyze_silero_vad,
+    call_hybrid_llm,
+    compute_vocal_presence_per_sec,
+    decode_audio_pcm_16k,
+    extract_window_features,
+    propose_ml_candidate_windows,
+    score_window_with_ml,
+    transcribe_local_whisper,
+)
+
 load_dotenv()
 
 
@@ -496,6 +507,8 @@ def _extract_heatmap_peak_clips(
 
         heat_score = round(min(100.0, max(60.0, p_val * 100.0)), 1)
         virality = round(min(99.0, 74.0 + p_val * 24.0), 1)
+        feats_hm = extract_window_features(start_s=clip_start, end_s=clip_end, total_dur_s=max(duration, clip_end), text=video_title)
+        ml_sc, ml_why = score_window_with_ml(feats_hm)
 
         picked.append({
             "_mid": p_mid,
@@ -508,7 +521,10 @@ def _extract_heatmap_peak_clips(
             "ending_payoff": "Auto-snapped cleanly to the end of the spoken sentence.",
             "reason": f"Detected directly from YouTube's Most-Replayed Heatmap peak ({int(heat_score)}/100 viewer replay surge).",
             "social_caption": f"Most replayed moment from the stream 🔥🤯 #viral #reels #shorts #stream",
-            "virality_score": virality,
+            "virality_score": round(0.75 * virality + 0.25 * ml_sc, 1),
+            "ml_score": ml_sc,
+            "ml_reason": ml_why,
+            "vad_speech_pct": int(round(feats_hm["speech_density_vad"] * 100)),
             "hook_score": round(min(98.0, 78.0 + p_val * 20.0), 1),
             "coherence_score": 88.0,
             "audio_energy_score": heat_score,
@@ -529,17 +545,14 @@ def generate_clip_metadata_from_words(
     video_title: str = "",
 ) -> Dict[str, str]:
     """
-    0.4s fast LLM call on JUST the 35-second clip transcript to generate a punchy
-    Hook Title, Reason, and Social Caption for instant Heatmap clips!
+    0.4s fast LLM call (Groq primary + Gemini fallback) on JUST the clip transcript
+    to generate a punchy Hook Title, Reason, and Social Caption!
     """
     text = " ".join(str(w.get("word", "")).strip() for w in words).strip()
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not text or not api_key:
+    if not text:
         return {}
 
-    try:
-        client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
-        prompt = f"""Video Title: {video_title}
+    prompt = f"""Video Title: {video_title}
 Clip Spoken Transcript: {text[:900]}
 
 Generate viral metadata for this exact Instagram Reel / TikTok clip. Return ONLY valid JSON:
@@ -548,21 +561,18 @@ Generate viral metadata for this exact Instagram Reel / TikTok clip. Return ONLY
   "reason": "One concise sentence explaining what happens in this viral moment.",
   "social_caption": "Punchy 1-line Instagram/TikTok caption with 4 viral hashtags"
 }}"""
-        comp = client.chat.completions.create(
-            model="openai/gpt-oss-20b",
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            temperature=0.3,
-            reasoning_effort="low",
-        )
-        parsed = json.loads(comp.choices[0].message.content)
-        return {
-            "hook_title": str(parsed.get("hook_title", "MOST REPLAYED MOMENT")).strip().upper()[:46],
-            "reason": str(parsed.get("reason", "")).strip(),
-            "social_caption": str(parsed.get("social_caption", "")).strip(),
-        }
-    except Exception:
-        return {}
+    raw, _ = call_hybrid_llm(prompt=prompt, json_mode=True, temperature=0.3, fast=True, max_tokens=320)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            return {
+                "hook_title": str(parsed.get("hook_title", "MOST REPLAYED MOMENT")).strip().upper()[:46],
+                "reason": str(parsed.get("reason", "")).strip(),
+                "social_caption": str(parsed.get("social_caption", "")).strip(),
+            }
+        except Exception:
+            pass
+    return {}
 
 
 # =============================================================================
@@ -721,63 +731,79 @@ def compute_audio_energy(mp3_path: str) -> List[float]:
     return [round(float(v), 1) for v in np.clip((arr / ref) * 100.0, 0.0, 100.0)]
 
 
-def transcribe_audio(mp3_path: str) -> Dict[str, Any]:
+def transcribe_audio(mp3_path: str, engine_mode: str = "auto") -> Dict[str, Any]:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
+
+    # Local RTX CUDA faster-whisper direct route or seamless fallback
+    if engine_mode == "local_gpu":
+        try:
+            res_loc = transcribe_local_whisper(mp3_path, model_size="base")
+            if res_loc.get("segments") or res_loc.get("words"):
+                return res_loc
+        except Exception:
+            if not api_key:
+                raise
+
     if not api_key:
-        raise ValueError("GROQ_API_KEY is missing in .env")
+        return transcribe_local_whisper(mp3_path, model_size="base")
 
-    client = Groq(api_key=api_key, timeout=35.0, max_retries=1)
-    with open(mp3_path, "rb") as audio_file:
-        resp = client.audio.transcriptions.create(
-            file=(Path(mp3_path).name, audio_file.read()),
-            model="whisper-large-v3-turbo",
-            response_format="verbose_json",
-            timestamp_granularities=["word", "segment"],
-            temperature=0.0,
-        )
+    try:
+        client = Groq(api_key=api_key, timeout=35.0, max_retries=1)
+        with open(mp3_path, "rb") as audio_file:
+            resp = client.audio.transcriptions.create(
+                file=(Path(mp3_path).name, audio_file.read()),
+                model="whisper-large-v3-turbo",
+                response_format="verbose_json",
+                timestamp_granularities=["word", "segment"],
+                temperature=0.0,
+            )
 
-    raw_words = _get(resp, "words", []) or []
-    raw_segments = _get(resp, "segments", []) or []
+        raw_words = _get(resp, "words", []) or []
+        raw_segments = _get(resp, "segments", []) or []
 
-    words = [
-        {
-            "word": str(_get(w, "word", "")).strip(),
-            "start": round(float(_get(w, "start", 0.0)), 3),
-            "end": round(float(_get(w, "end", 0.0)), 3),
+        words = [
+            {
+                "word": str(_get(w, "word", "")).strip(),
+                "start": round(float(_get(w, "start", 0.0)), 3),
+                "end": round(float(_get(w, "end", 0.0)), 3),
+            }
+            for w in raw_words
+            if str(_get(w, "word", "")).strip()
+        ]
+
+        segments = [
+            {
+                "start": round(float(_get(s, "start", 0.0)), 2),
+                "end": round(float(_get(s, "end", 0.0)), 2),
+                "text": str(_get(s, "text", "")).strip(),
+            }
+            for s in raw_segments
+            if str(_get(s, "text", "")).strip()
+        ]
+
+        if not words and segments:
+            for seg in segments:
+                tokens = seg["text"].split()
+                if not tokens:
+                    continue
+                step = max(0.05, (seg["end"] - seg["start"]) / len(tokens))
+                for i, tok in enumerate(tokens):
+                    words.append({
+                        "word": tok,
+                        "start": round(seg["start"] + i * step, 3),
+                        "end": round(seg["start"] + (i + 1) * step, 3),
+                    })
+
+        return {
+            "language": _get(resp, "language", "en"),
+            "text": _get(resp, "text", ""),
+            "words": words,
+            "segments": segments,
+            "engine": "Groq whisper-large-v3-turbo",
         }
-        for w in raw_words
-        if str(_get(w, "word", "")).strip()
-    ]
-
-    segments = [
-        {
-            "start": round(float(_get(s, "start", 0.0)), 2),
-            "end": round(float(_get(s, "end", 0.0)), 2),
-            "text": str(_get(s, "text", "")).strip(),
-        }
-        for s in raw_segments
-        if str(_get(s, "text", "")).strip()
-    ]
-
-    if not words and segments:
-        for seg in segments:
-            tokens = seg["text"].split()
-            if not tokens:
-                continue
-            step = max(0.05, (seg["end"] - seg["start"]) / len(tokens))
-            for i, tok in enumerate(tokens):
-                words.append({
-                    "word": tok,
-                    "start": round(seg["start"] + i * step, 3),
-                    "end": round(seg["start"] + (i + 1) * step, 3),
-                })
-
-    return {
-        "language": _get(resp, "language", "en"),
-        "text": _get(resp, "text", ""),
-        "words": words,
-        "segments": segments,
-    }
+    except Exception:
+        # Seamless Hybrid Fallback to local CUDA faster-whisper!
+        return transcribe_local_whisper(mp3_path, model_size="base")
 
 
 def _find_clean_sentence_end(
@@ -954,6 +980,7 @@ def transcribe_and_snap_clip(
     target_dur: float,
     caption_lang: str = "hinglish",
     temp_dir: str = "temp",
+    engine_mode: str = "auto",
 ) -> Dict[str, Any]:
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
     tmp_mp3 = str(Path(temp_dir) / f"clip_sync_{uuid.uuid4().hex[:8]}.mp3")
@@ -968,14 +995,14 @@ def transcribe_and_snap_clip(
             check=True,
         )
         file_dur = _get_media_duration(tmp_mp3)
-        res = transcribe_audio(tmp_mp3)
+        res = transcribe_audio(tmp_mp3, engine_mode=engine_mode)
         raw_words = res.get("words", [])
         raw_segs = res.get("segments", [])
 
         clean_end = _find_clean_sentence_end(raw_segs, raw_words, target_dur, file_dur)
         snapped_words = [w for w in raw_words if w["start"] < clean_end - 0.08]
         final_words = convert_words_language(snapped_words, caption_lang=caption_lang)
-        return {"words": final_words, "clean_end": clean_end}
+        return {"words": final_words, "clean_end": clean_end, "asr_engine": res.get("engine", "")}
     finally:
         try:
             if Path(tmp_mp3).exists():
@@ -1091,36 +1118,40 @@ def find_viral_highlights(
     max_dur: int = 58,
     needs_word_sync: bool = False,
     fast_llm: bool = False,
+    engine_mode: str = "auto",
+    vad_per_sec: Optional[List[float]] = None,
+    pause_times: Optional[List[float]] = None,
+    presence_per_sec: Optional[List[float]] = None,
 ) -> List[Dict[str, Any]]:
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("Groq API key missing for highlight scoring.")
-    client = Groq(api_key=api_key, timeout=35.0, max_retries=1)
-    segments = transcript["segments"]
+    segments = transcript.get("segments") or []
 
     if duration < min_dur + 5:
         min_dur = max(12, int(duration * 0.45))
         max_dur = max(min_dur + 5, int(duration))
 
-    annotated = _build_story_safe_transcript(segments, energy_curve)
-    title_hint = f"VIDEO TITLE: {video_title}\n" if video_title else ""
+    raw_json = None
+    llm_provider = "Offline ML Engine"
 
-    goal_hints = {
-        "viral_hook": "Prioritize shocking reveals, dramatic turning points, bold mysteries, and irresistible curiosity cliffhangers.",
-        "educational": "Prioritize complete mind-blowing facts, counter-intuitive explanations, and crystal-clear lessons with a strong conclusion.",
-        "funny_hype": "Prioritize funniest reactions, peak banter, unexpected punchlines, and chaotic hype moments.",
-        "motivational": "Prioritize powerful life realizations, intense emotional highs, and memorable takeaways.",
-    }
-    goal_instruction = goal_hints.get(clip_goal, goal_hints["viral_hook"])
+    if engine_mode != "local_gpu" and segments:
+        annotated = _build_story_safe_transcript(segments, energy_curve)
+        title_hint = f"VIDEO TITLE: {video_title}\n" if video_title else ""
 
-    system_prompt = (
-        "You are an elite viral Instagram Reels / TikTok / YouTube Shorts director. "
-        "Every clip MUST deliver a COMPLETE high-retention arc: "
-        "(1) Scroll-stopping Hook -> (2) Rising tension / emotion -> (3) Clear Payoff or Cliffhanger. "
-        "Never cut mid-sentence. Return ONLY valid JSON."
-    )
+        goal_hints = {
+            "viral_hook": "Prioritize shocking reveals, dramatic turning points, bold mysteries, and irresistible curiosity cliffhangers.",
+            "educational": "Prioritize complete mind-blowing facts, counter-intuitive explanations, and crystal-clear lessons with a strong conclusion.",
+            "funny_hype": "Prioritize funniest reactions, peak banter, unexpected punchlines, and chaotic hype moments.",
+            "motivational": "Prioritize powerful life realizations, intense emotional highs, and memorable takeaways.",
+        }
+        goal_instruction = goal_hints.get(clip_goal, goal_hints["viral_hook"])
 
-    user_prompt = f"""{title_hint}VIDEO TYPE: {video_type}
+        system_prompt = (
+            "You are an elite viral Instagram Reels / TikTok / YouTube Shorts director. "
+            "Every clip MUST deliver a COMPLETE high-retention arc: "
+            "(1) Scroll-stopping Hook -> (2) Rising tension / emotion -> (3) Clear Payoff or Cliffhanger. "
+            "Never cut mid-sentence. Return ONLY valid JSON."
+        )
+
+        user_prompt = f"""{title_hint}VIDEO TYPE: {video_type}
 TARGET CLIP STYLE: {goal_instruction}
 TOTAL LENGTH: {duration:.1f}s
 
@@ -1154,45 +1185,81 @@ Return strictly this JSON:
 NUMBERED TRANSCRIPT:
 {annotated}
 """
+        raw_json, llm_provider = call_hybrid_llm(
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+            json_mode=True,
+            temperature=0.25,
+            fast=fast_llm,
+            max_tokens=1500,
+        )
 
-    raw_json = None
-    last_err = None
-    models = (
-        [("openai/gpt-oss-20b", "low"), ("openai/gpt-oss-120b", "low")]
-        if fast_llm
-        else [("openai/gpt-oss-120b", "medium"), ("openai/gpt-oss-20b", "low")]
-    )
-    for model_id, effort in models:
-        try:
-            completion = client.chat.completions.create(
-                model=model_id,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.25,
-                reasoning_effort=effort,
-            )
-            raw_json = completion.choices[0].message.content
-            break
-        except Exception as e:
-            last_err = e
-
-    if not raw_json:
-        raise RuntimeError(f"Groq highlight scoring failed: {last_err}")
-
-    try:
-        parsed = json.loads(raw_json)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", raw_json, re.DOTALL)
-        if not match:
-            raise RuntimeError("LLM returned non-JSON output.")
-        parsed = json.loads(match.group(0))
-
-    raw_clips = parsed.get("clips", [])
     words = transcript.get("words", [])
     results = []
+
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", raw_json, re.DOTALL)
+            parsed = json.loads(match.group(0)) if match else {"clips": []}
+        raw_clips = parsed.get("clips", [])
+    else:
+        raw_clips = []
+
+    # Fallback / Local Hybrid ML Ranker path when LLM is skipped or offline
+    if not raw_clips:
+        ml_cands = propose_ml_candidate_windows(
+            duration=duration,
+            energy_curve=energy_curve,
+            segments=segments,
+            vad_per_sec=vad_per_sec,
+            pause_times=pause_times,
+            presence_per_sec=presence_per_sec,
+            min_dur=min_dur,
+            max_dur=max_dur,
+            top_k=num_clips,
+        )
+        for rank_i, cand in enumerate(ml_cands, 1):
+            s_t, e_t = cand["start"], cand["end"]
+            feats = cand["features"]
+            clip_words = []
+            if not needs_word_sync and words:
+                clip_words = [
+                    {
+                        "word": w["word"],
+                        "start": round(max(0.0, w["start"] - s_t), 3),
+                        "end": round(max(0.05, w["end"] - s_t), 3),
+                    }
+                    for w in words
+                    if w["end"] > s_t and w["start"] < e_t
+                ]
+            a_score = _energy_stats(energy_curve, s_t, e_t)
+            results.append({
+                "rank": rank_i,
+                "start": s_t,
+                "end": e_t,
+                "duration": round(e_t - s_t, 2),
+                "hook_title": f"HIGHLIGHT CLIP #{rank_i}",
+                "category": "LightGBM Hybrid Peak",
+                "opening_hook": cand["ml_reason"],
+                "ending_payoff": "Aligned cleanly to Silero VAD speech pause boundary.",
+                "reason": f"Selected by LightGBM Hybrid Ranker: {cand['ml_reason']}.",
+                "social_caption": "Top moment selected by ClipPulse Hybrid AI! #shorts #reels #clips",
+                "virality_score": cand["ml_score"],
+                "ml_score": cand["ml_score"],
+                "ml_reason": cand["ml_reason"],
+                "vad_speech_pct": int(round(feats["speech_density_vad"] * 100)),
+                "hook_score": round(min(98.0, max(72.0, cand["ml_score"] + 1.5)), 1),
+                "coherence_score": round(min(96.0, 82.0 + feats["sentence_boundary_fit"] * 12.0), 1),
+                "audio_energy_score": a_score,
+                "llm_provider": llm_provider,
+                "video_type": video_type,
+                "needs_word_sync": needs_word_sync or (len(clip_words) == 0),
+                "needs_title_from_clip": True,
+                "words": clip_words,
+            })
+        return results
 
     for c in raw_clips:
         s_id = c.get("start_id")
@@ -1224,7 +1291,6 @@ NUMBERED TRANSCRIPT:
         hook_score = float(np.clip(float(c.get("hook_score", 82)), 0, 100))
         coherence_score = float(np.clip(float(c.get("coherence_score", 82)), 0, 100))
         audio_score = _energy_stats(energy_curve, start, end)
-        virality_score = round(0.45 * hook_score + 0.35 * coherence_score + 0.20 * audio_score, 1)
 
         clip_words = []
         if not needs_word_sync and words:
@@ -1238,6 +1304,26 @@ NUMBERED TRANSCRIPT:
                 if w["end"] > start and w["start"] < end
             ]
 
+        seg_txt = " ".join(
+            str(sg.get("text", "")).strip()
+            for sg in segments
+            if sg.get("end", 0) >= start and sg.get("start", 0) <= end
+        )
+        feats = extract_window_features(
+            start_s=start,
+            end_s=end,
+            total_dur_s=duration,
+            energy_curve=energy_curve,
+            words=clip_words,
+            text=seg_txt,
+            vad_per_sec=vad_per_sec,
+            pause_times=pause_times,
+            presence_per_sec=presence_per_sec,
+        )
+        ml_sc, ml_why = score_window_with_ml(feats)
+        story_score = 0.45 * hook_score + 0.35 * coherence_score + 0.20 * audio_score
+        virality_score = round(0.70 * story_score + 0.30 * ml_sc, 1)
+
         results.append({
             "start": round(start, 2),
             "end": round(end, 2),
@@ -1249,9 +1335,13 @@ NUMBERED TRANSCRIPT:
             "reason": str(c.get("reason", "")).strip(),
             "social_caption": str(c.get("social_caption", "")).strip(),
             "virality_score": virality_score,
+            "ml_score": ml_sc,
+            "ml_reason": ml_why,
+            "vad_speech_pct": int(round(feats["speech_density_vad"] * 100)),
             "hook_score": round(hook_score, 1),
             "coherence_score": round(coherence_score, 1),
             "audio_energy_score": audio_score,
+            "llm_provider": llm_provider,
             "video_type": video_type,
             "needs_word_sync": needs_word_sync or (len(clip_words) == 0),
             "needs_title_from_clip": False,
@@ -1277,6 +1367,7 @@ def analyze_video(
     status_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     start_offset: float = 0.0,
+    engine_mode: str = "auto",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -1355,6 +1446,10 @@ def analyze_video(
             "timings": timings,
         }
 
+    vad_per_sec: Optional[List[float]] = None
+    pause_times: Optional[List[float]] = None
+    presence_sec: Optional[List[float]] = None
+
     # FAST CAPTION PATH (if YouTube captions exist)
     if yt_meta and len(yt_meta.get("segments", [])) >= 4:
         log("Captions loaded — computing audience pace curve...", 0.45)
@@ -1384,7 +1479,7 @@ def analyze_video(
             start_offset = _parse_url_timestamp(source)
 
         scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (180 if _is_url(source) else None)
-        log("Extracting 16 kHz mono audio track...", 0.25)
+        log("Extracting 16 kHz mono audio & Silero VAD profile...", 0.25)
         t0 = time.perf_counter()
         audio_info = extract_compressed_audio(source, temp_dir=temp_dir, max_scan_seconds=scan_cap, start_offset=start_offset)
         if yt_meta:
@@ -1393,27 +1488,42 @@ def analyze_video(
             audio_info["title"] = yt_meta.get("title", "")
         timings["audio_extract_s"] = round(time.perf_counter() - t0, 2)
 
-        log("Profiling audio RMS excitement curve...", 0.40)
+        log("Running Silero VAD ONNX & 1-4 kHz acoustic excitement scan...", 0.40)
         t0 = time.perf_counter()
         energy_curve = compute_audio_energy(audio_info["mp3_path"])
+        try:
+            pcm_16k = decode_audio_pcm_16k(audio_info["mp3_path"])
+            vad_res = analyze_silero_vad(audio_info["mp3_path"], samples_16k=pcm_16k)
+            vad_per_sec = vad_res["vad_per_sec"]
+            pause_times = vad_res["pause_times"]
+            presence_sec = compute_vocal_presence_per_sec(pcm_16k)
+        except Exception:
+            vad_per_sec, pause_times, presence_sec = None, None, None
         timings["audio_energy_s"] = round(time.perf_counter() - t0, 2)
 
-        log("Transcribing speech with Groq Whisper-v3-Turbo...", 0.55)
-        t0 = time.perf_counter()
-        transcript = transcribe_audio(audio_info["mp3_path"])
-        timings["transcribe_s"] = round(time.perf_counter() - t0, 2)
-        needs_word_sync = False
+        # Ultra-fast Local LightGBM + Silero VAD shortcut for long local files or local_gpu mode!
+        if engine_mode == "local_gpu" or (fast_heatmap_mode and float(audio_info["duration"]) > 110.0):
+            log("Scoring windows locally with Silero VAD + LightGBM Hybrid Ranker...", 0.72)
+            transcript = {"language": "auto", "text": "", "words": [], "segments": []}
+            timings["transcribe_s"] = 0.0
+            needs_word_sync = True
+        else:
+            log("Transcribing speech (Groq / CUDA Whisper)...", 0.55)
+            t0 = time.perf_counter()
+            transcript = transcribe_audio(audio_info["mp3_path"], engine_mode=engine_mode)
+            timings["transcribe_s"] = round(time.perf_counter() - t0, 2)
+            needs_word_sync = False
 
-        actual_offset = audio_info.get("start_offset", 0.0)
-        if actual_offset > 0.0:
-            for seg in transcript.get("segments", []):
-                seg["start"] = round(seg["start"] + actual_offset, 2)
-                seg["end"] = round(seg["end"] + actual_offset, 2)
-                for w in seg.get("words", []):
-                    w["start"] = round(w["start"] + actual_offset, 2)
-                    w["end"] = round(w["end"] + actual_offset, 2)
+            actual_offset = audio_info.get("start_offset", 0.0)
+            if actual_offset > 0.0:
+                for seg in transcript.get("segments", []):
+                    seg["start"] = round(seg["start"] + actual_offset, 2)
+                    seg["end"] = round(seg["end"] + actual_offset, 2)
+                    for w in seg.get("words", []):
+                        w["start"] = round(w["start"] + actual_offset, 2)
+                        w["end"] = round(w["end"] + actual_offset, 2)
 
-    log(f"Selecting top {num_clips} viral arcs ({'Fast 20B' if fast_heatmap_mode else '120B Story Director'})...", 0.78)
+    log(f"Selecting top {num_clips} viral arcs (Hybrid LightGBM + LLM)...", 0.78)
     t0 = time.perf_counter()
     dur_target = yt_meta["duration"] if (yt_meta and yt_meta.get("duration", 0) > 0) else (audio_info["duration"] + audio_info.get("start_offset", 0.0))
     clips = find_viral_highlights(
@@ -1429,10 +1539,20 @@ def analyze_video(
         max_dur=max_dur,
         needs_word_sync=needs_word_sync,
         fast_llm=fast_heatmap_mode,
+        engine_mode=engine_mode,
+        vad_per_sec=vad_per_sec,
+        pause_times=pause_times,
+        presence_per_sec=presence_sec,
     )
     timings["scoring_s"] = round(time.perf_counter() - t0, 2)
     timings["phase1_total_s"] = round(time.perf_counter() - t_total, 2)
     log("Highlight discovery complete.", 1.0)
+
+    disc_label = (
+        "Local GPU LightGBM + Silero VAD"
+        if engine_mode == "local_gpu"
+        else ("Hybrid LightGBM + Story AI" if fast_heatmap_mode else "120B Story-Arc + LightGBM Hybrid")
+    )
 
     return {
         "audio_info": audio_info,
@@ -1440,7 +1560,7 @@ def analyze_video(
         "transcript": transcript,
         "video_type": video_type,
         "clip_goal": clip_goal,
-        "discovery_mode": "Fast Stream Fallback" if fast_heatmap_mode else "120B Story-Arc Director",
+        "discovery_mode": disc_label,
         "clips": clips,
         "timings": timings,
     }
