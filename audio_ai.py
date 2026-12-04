@@ -30,13 +30,25 @@ load_dotenv()
 
 def run_with_tree_timeout(cmd: List[str], timeout_s: int = 45) -> Tuple[int, str, str]:
     """Run subprocess safely and kill entire child process tree on timeout (Windows-safe)."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    popen_kw: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    proc = subprocess.Popen(cmd, **popen_kw)
     try:
         out, err = proc.communicate(timeout=timeout_s)
         return proc.returncode, out or "", err or ""
     except subprocess.TimeoutExpired:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+            )
         else:
             proc.kill()
         try:
