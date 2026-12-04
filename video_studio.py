@@ -174,6 +174,8 @@ KEYWORD_TO_EMOJI: Dict[str, str] = {
 
 _NVENC_AVAILABLE: Optional[bool] = None
 _EMOJI_IMG_CACHE: Dict[Tuple[str, int], Optional[Image.Image]] = {}
+_FAILED_FONT_FETCH: set = set()
+_FAILED_EMOJI_FETCH: set = set()
 _ASSET_LOCK = threading.Lock()
 
 
@@ -202,8 +204,8 @@ def check_nvenc_available() -> bool:
         return _NVENC_AVAILABLE
     cmd = [
         "ffmpeg", "-y", "-v", "error",
-        "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1",
-        "-c:v", "h264_nvenc", "-f", "null", "-",
+        "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+        "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18", "-b:v", "0", "-f", "null", "-",
     ]
     res = subprocess.run(cmd, capture_output=True)
     _NVENC_AVAILABLE = (res.returncode == 0)
@@ -220,18 +222,18 @@ def _ensure_template_font(font_filename: str, assets_dir: str = "assets") -> Opt
             return cand
 
     url = FONT_DOWNLOAD_URLS.get(font_filename)
-    if url:
+    if url and font_filename not in _FAILED_FONT_FETCH:
         dst = fonts_dir / font_filename
         with _ASSET_LOCK:
-            if not dst.exists():
+            if not dst.exists() and font_filename not in _FAILED_FONT_FETCH:
                 try:
                     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req, timeout=2.0) as resp:
                         data = resp.read()
                         if len(data) > 8000:
                             dst.write_bytes(data)
                 except Exception:
-                    pass
+                    _FAILED_FONT_FETCH.add(font_filename)
         if dst.exists() and dst.stat().st_size > 8000:
             return dst
 
@@ -294,23 +296,25 @@ def _get_hd_emoji(emoji_key: str, size: int = 72, assets_dir: str = "assets") ->
     cache_dir.mkdir(parents=True, exist_ok=True)
     png_path = cache_dir / f"{emoji_key}_3d.png"
 
-    if not png_path.exists():
+    if not png_path.exists() and emoji_key not in _FAILED_EMOJI_FETCH:
         folder_enc = urllib.parse.quote(folder)
         urls = [
             f"https://cdn.jsdelivr.net/gh/microsoft/fluentui-emoji@main/assets/{folder_enc}/3D/{filename}",
-            f"https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/{folder_enc}/3D/{filename}",
             f"https://cdn.jsdelivr.net/npm/emoji-datasource-apple/img/apple/64/{apple_hex}.png",
         ]
         for url in urls:
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=3.5) as resp:
+                with urllib.request.urlopen(req, timeout=1.8) as resp:
                     data = resp.read()
                     if len(data) > 500:
                         png_path.write_bytes(data)
                         break
             except Exception:
                 continue
+        if not png_path.exists():
+            with _ASSET_LOCK:
+                _FAILED_EMOJI_FETCH.add(emoji_key)
 
     if not png_path.exists():
         with _ASSET_LOCK:
@@ -414,7 +418,7 @@ def _render_hook_card_layer(
     font_path: Optional[Path],
     assets_dir: str = "assets",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Opus Hormozi"])
+    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Pulse Hormozi"])
     accent = preset["accent_rgb"]
     font = _load_font_for_text(title, font_path, 35)
 
@@ -486,7 +490,7 @@ def _render_outro_cta_layer(
     assets_dir: str = "assets",
     cta_text: str = "WATCH FULL VIDEO",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Opus Hormozi"])
+    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Pulse Hormozi"])
     accent = preset["accent_rgb"]
     font = _load_font_for_text(cta_text, font_path, 38)
     sub_font = _load_font_for_text("LIKE", font_path, 22)
@@ -537,7 +541,7 @@ def _build_viral_caption_timeline(
     if not words:
         return []
 
-    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Opus Hormozi"])
+    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Pulse Hormozi"])
     mode = preset["mode"]
     base_size = preset["font_size"]
     use_upper = preset["uppercase"]
@@ -921,15 +925,16 @@ def _analyze_shots_and_framing(
     if framing_mode == "gameplay_split":
         # Robust Streamer Webcam Locator (Perimeter Quadrant Scan):
         # Samples up to 16 frames strictly in the 4 perimeter webcam quadrants.
-        # Ignores central gameplay region (0.32 < x < 0.68) so game cutscenes, NPCs, and car passengers are NEVER mistaken for streamer!
+        # Ignores central gameplay region (0.38 < x < 0.62) so game cutscenes, NPCs, and car passengers are NEVER mistaken for streamer!
         detector = _MultiFaceDetector(assets_dir=assets_dir)
         quadrants = {
-            "bottom_left":  (0.0, 0.28, 0.35, 0.95),
-            "bottom_right": (0.65, 0.28, 1.0, 0.95),
-            "top_left":     (0.0, 0.0, 0.35, 0.55),
-            "top_right":    (0.65, 0.0, 1.0, 0.55),
+            "bottom_left":  (0.0, 0.28, 0.38, 0.96),
+            "bottom_right": (0.62, 0.28, 1.0, 0.96),
+            "top_left":     (0.0, 0.0, 0.38, 0.56),
+            "top_right":    (0.62, 0.0, 1.0, 0.56),
         }
         quad_detections: Dict[str, List[Tuple[float, float, float]]] = {k: [] for k in quadrants}
+        sampled_frames: List[np.ndarray] = []
         stride_gp = max(1, total_est // 16)
 
         for fi in range(0, total_est, stride_gp):
@@ -937,6 +942,7 @@ def _analyze_shots_and_framing(
             ret, f_test = cap.read()
             if not ret:
                 break
+            sampled_frames.append(f_test)
             fh, fw = f_test.shape[:2]
             for q_name, (x1n, y1n, x2n, y2n) in quadrants.items():
                 qx1, qy1 = int(round(x1n * fw)), int(round(y1n * fh))
@@ -944,16 +950,35 @@ def _analyze_shots_and_framing(
                 q_crop = f_test[qy1:qy2, qx1:qx2]
                 fcs = detector.detect_faces(q_crop)
                 for fc in fcs:
-                    # Map normalized face coordinate inside crop back to full frame
                     fx_full = (qx1 + fc[0] * (qx2 - qx1)) / float(fw)
                     fy_full = (qy1 + fc[1] * (qy2 - qy1)) / float(fh)
                     fw_full = fc[2] * (qx2 - qx1) / float(fw)
                     quad_detections[q_name].append((fx_full, fy_full, fw_full))
 
+        max_hits = max((len(v) for v in quad_detections.values()), default=0)
+
+        # Low-light CLAHE enhancement fallback pass if corner webcam was too dim
+        if max_hits < 2 and sampled_frames:
+            clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(6, 6))
+            for f_test in sampled_frames[::2]:
+                fh, fw = f_test.shape[:2]
+                for q_name, (x1n, y1n, x2n, y2n) in quadrants.items():
+                    qx1, qy1 = int(round(x1n * fw)), int(round(y1n * fh))
+                    qx2, qy2 = int(round(x2n * fw)), int(round(y2n * fh))
+                    q_crop = f_test[qy1:qy2, qx1:qx2]
+                    lab = cv2.cvtColor(q_crop, cv2.COLOR_BGR2LAB)
+                    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+                    q_enh = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+                    fcs = detector.detect_faces(q_enh)
+                    for fc in fcs:
+                        fx_full = (qx1 + fc[0] * (qx2 - qx1)) / float(fw)
+                        fy_full = (qy1 + fc[1] * (qy2 - qy1)) / float(fh)
+                        fw_full = fc[2] * (qx2 - qx1) / float(fw)
+                        quad_detections[q_name].append((fx_full, fy_full, fw_full))
+
         cap.release()
         detector.close()
 
-        # Find winning quadrant with consistent streamer webcam detections
         best_quad = None
         max_hits = 0
         for q_name, dets in quad_detections.items():
@@ -965,11 +990,11 @@ def _analyze_shots_and_framing(
             dets = quad_detections[best_quad]
             cam_cx = float(np.median([d[0] for d in dets]))
             cam_cy = float(np.median([d[1] for d in dets]))
-            cam_w = 0.21
+            med_w = float(np.median([d[2] for d in dets]))
+            cam_w = float(np.clip(med_w * 2.2, 0.18, 0.28))
             print(f"[video_studio] Found streamer webcam in {best_quad} ({max_hits} hits): cx={cam_cx:.3f}, cy={cam_cy:.3f}, w={cam_w:.3f}")
         else:
-            # Universal streamer webcam position: Bottom-Left (Kai Cenat, xQc, GTA V/VI & FPS streamers)
-            cam_cx, cam_cy = 0.09, 0.53
+            cam_cx, cam_cy = 0.13, 0.72
             cam_w = 0.21
             print(f"[video_studio] Defaulting to standard streamer webcam position (bottom-left): cx={cam_cx:.3f}, cy={cam_cy:.3f}, w={cam_w:.3f}")
 
@@ -1631,7 +1656,7 @@ def extract_video_segment(
                                 "-ss", f"{start:.3f}", "-i", stream_urls[1],
                                 "-t", f"{duration:.3f}",
                                 "-map", "0:v:0", "-map", "1:a:0",
-                                "-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
                                 "-c:a", "aac", "-b:a", "192k",
                                 "-avoid_negative_ts", "make_zero",
                                 out_path,
@@ -1643,7 +1668,7 @@ def extract_video_segment(
                                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                                 "-ss", f"{start:.3f}", "-i", stream_urls[0],
                                 "-t", f"{duration:.3f}",
-                                "-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
                                 "-c:a", "aac", "-b:a", "192k",
                                 "-avoid_negative_ts", "make_zero",
                                 out_path,
@@ -1669,7 +1694,7 @@ def extract_video_segment(
                     "-ss", f"{start:.3f}", "-i", direct_mp4["a"],
                     "-t", f"{duration:.3f}",
                     "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k",
                     "-avoid_negative_ts", "make_zero",
                     out_path,
@@ -1710,7 +1735,7 @@ def extract_video_segment(
                     [
                         "ffmpeg", "-y", "-v", "error",
                         "-i", raw_file,
-                        "-c:v", "libx264", "-preset", "superfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-b:a", "192k",
                         "-avoid_negative_ts", "make_zero",
                         out_path,
@@ -1726,7 +1751,7 @@ def extract_video_segment(
 
         raise RuntimeError(
             f"YouTube HD clip download failed: {last_dl_err or 'Playback restricted by YouTube'}. "
-            "Please paste your cookies in the sidebar under 'YouTube Cloud Cookies' or add YOUTUBE_COOKIES in Streamlit Secrets."
+            "Please paste your cookies in the sidebar under 'API key & YouTube cookies' or add YOUTUBE_COOKIES in Streamlit Secrets."
         )
 
     cmd = [
@@ -1734,7 +1759,7 @@ def extract_video_segment(
         "-ss", f"{start:.3f}",
         "-i", source,
         "-t", f"{duration:.3f}",
-        "-c:v", "libx264", "-preset", "superfast", "-crf", "15", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-avoid_negative_ts", "make_zero",
         out_path,
@@ -1864,6 +1889,8 @@ def render_viral_reel(
 
     cap_probe = cv2.VideoCapture(seg_path)
     probe_fps = cap_probe.get(cv2.CAP_PROP_FPS) or 30.0
+    if probe_fps < 5.0 or probe_fps > 60.5:
+        probe_fps = 30.0
     probe_frames = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     probe_h = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap_probe.release()
@@ -1871,7 +1898,7 @@ def render_viral_reel(
 
     # 3. Framing analysis (0.0s instant for full_uncropped / wide_cinematic!)
     log(f"Framing {probe_h}p → 9:16 layout ({effective_framing})...")
-    prog(0.36, f"Step 3/4: Layout ready ({effective_framing})...")
+    prog(0.36, f"Step 3/4: Framing layout ({effective_framing})...")
     t0 = time.perf_counter()
     track = _analyze_shots_and_framing(
         seg_path,
@@ -1883,17 +1910,19 @@ def render_viral_reel(
     timings["face_track_s"] = round(time.perf_counter() - t0, 2)
 
     fps = track["fps"]
+    if fps < 5.0 or fps > 60.5:
+        fps = probe_fps
     n_frames = min(stop_frame, track["frames"])
     actual_dur = max(1.0, n_frames / fps)
     outro_tail_s = 1.65 if smooth_outro else 0.0
     tail_frames = int(round(fps * outro_tail_s))
     total_out_frames = n_frames + tail_frames
 
-    # 4. Pre-render OpusClip Caption Template + Auto Google Font + HD 3D Emojis
+    # 4. Pre-render ClipPulse Caption Template + Auto Google Font + HD 3D Emojis
     log(f"Building '{style_name}' captions, Google Font & HD 3D emojis...")
     prog(0.42, f"Building '{style_name}' captions & 3D emojis...")
     t0 = time.perf_counter()
-    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Opus Hormozi"])
+    preset = STYLE_PRESETS.get(style_name, STYLE_PRESETS["Pulse Hormozi"])
     font_path = _ensure_template_font(preset["font_file"], assets_dir=assets_dir)
     accent_rgb = preset["accent_rgb"]
     accent_bgr = (accent_rgb[2], accent_rgb[1], accent_rgb[0])
@@ -1925,7 +1954,7 @@ def render_viral_reel(
     # 5. CRISP HQ FFmpeg Export
     use_nvenc = check_nvenc_available()
     v_enc_args = (
-        ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p"]
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p"]
         if use_nvenc
         else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p"]
     )
@@ -2019,6 +2048,7 @@ def render_viral_reel(
     ]
 
     log(f"Encoding HQ 9:16 Reel from {probe_h}p ({'Still Static' if is_still_static else transition_style})...")
+    prog(0.45, "Step 4/4: Rendering frames & encoding video...")
     t0 = time.perf_counter()
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -2207,13 +2237,13 @@ def render_viral_reel(
             proc.stdin.write(out_frame.tobytes())
             idx += 1
 
-            if progress_cb and idx % 20 == 0:
+            if progress_cb and idx % 10 == 0:
                 elapsed_enc = max(0.1, time.perf_counter() - t0)
                 enc_fps = idx / elapsed_enc
                 rem_frames = max(0, total_out_frames - idx)
                 eta_s = max(1, int(round(rem_frames / max(1.0, enc_fps))))
-                frac = 0.45 + 0.50 * (idx / float(max(1, total_out_frames)))
-                prog(frac, f"Step 4/4: Encoding HQ Reel ({int(frac * 100)}%) — Est. ~{eta_s}s left")
+                frac = 0.45 + 0.52 * (idx / float(max(1, total_out_frames)))
+                prog(frac, f"Step 4/4: Rendering & encoding ({int(frac * 100)}%) — ~{eta_s}s left")
 
         # SMOOTH CINEMATIC OUTRO TAIL (100% STILL in still_static mode — zero wobble!)
         if smooth_outro and tail_frames > 0 and last_clean_frame is not None:
@@ -2280,12 +2310,13 @@ def render_viral_reel(
 
     return {
         "output_path": output_path,
-        "encoder": f"{probe_h}p src • {'NVENC HQ' if use_nvenc else 'x264 HQ'}",
+        "encoder": f"{probe_h}p src • {'NVENC GPU' if use_nvenc else 'x264 CPU'}",
         "font_used": font_path.name if font_path else "Default",
         "framing_mode": effective_framing,
         "style_name": style_name,
         "transition_style": transition_style,
-        "snapped_duration_s": round(actual_dur, 2),
+        "snapped_end": round(float(clip_data["start"]) + actual_dur, 2),
+        "snapped_duration_s": round(actual_dur + outro_tail_s, 2),
         "updated_meta": updated_meta,
         "cv_meta": {
             "detector_engine": track["detector_engine"],

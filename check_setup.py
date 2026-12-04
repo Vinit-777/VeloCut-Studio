@@ -6,7 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 print("=" * 60)
-print("       VeloCut Studio / ClipPulse — Environment Health Check")
+print("          ClipPulse Studio — Environment Health Check")
 print("=" * 60)
 
 # 1. Check .env & Groq API Key
@@ -95,7 +95,7 @@ if api_key.startswith("gsk_"):
 try:
     from yt_auth import test_youtube_access, resolve_cookies_path
     c_path = resolve_cookies_path()
-    c_status = f"with cookies ({c_path.name})" if c_path.exists() and c_path.stat().st_size > 100 else "direct mode"
+    c_status = f"with cookies ({c_path.name})" if (c_path is not None and c_path.exists() and c_path.stat().st_size > 100) else "direct mode"
     print(f"[INFO] Testing YouTube connectivity ({c_status})...")
     ok, detail = test_youtube_access()
     if ok:

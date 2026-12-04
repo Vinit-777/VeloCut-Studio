@@ -1,10 +1,9 @@
-streamlit
+streamlit>=1.67.0
 groq
-yt-dlp[default]
+yt-dlp[default]>=2026.11.23
 opencv-python-headless
 mediapipe
 numpy
-scipy
 plotly
 pillow
 python-dotenv

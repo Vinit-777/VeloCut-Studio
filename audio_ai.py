@@ -444,6 +444,7 @@ def _extract_heatmap_peak_clips(
     num_clips: int = 5,
     min_dur: int = 30,
     max_dur: int = 48,
+    min_start_sec: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """
     INSTANT (~0.01s) Most-Watched Peak Extractor for Livestreams, Ended Streams & Long Videos!
@@ -456,9 +457,16 @@ def _extract_heatmap_peak_clips(
     target_dur = round((min_dur + max_dur) / 2.0, 1)
     min_spacing = max(target_dur + 18.0, 65.0)
 
-    # Rank all heatmap buckets by viewer replay intensity (highest first)
+    filtered_heatmap = (
+        [h for h in heatmap if float(h.get("start_time", 0.0)) >= max(0.0, min_start_sec - 5.0)]
+        if min_start_sec > 0.0
+        else heatmap
+    )
+    candidate_pool = filtered_heatmap if len(filtered_heatmap) >= num_clips else heatmap
+
+    # Rank all candidate heatmap buckets by viewer replay intensity (highest first)
     ranked = sorted(
-        heatmap,
+        candidate_pool,
         key=lambda h: float(h.get("value", 0.0)),
         reverse=True,
     )
@@ -530,7 +538,7 @@ def generate_clip_metadata_from_words(
         return {}
 
     try:
-        client = Groq(api_key=api_key)
+        client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
         prompt = f"""Video Title: {video_title}
 Clip Spoken Transcript: {text[:900]}
 
@@ -718,7 +726,7 @@ def transcribe_audio(mp3_path: str) -> Dict[str, Any]:
     if not api_key:
         raise ValueError("GROQ_API_KEY is missing in .env")
 
-    client = Groq(api_key=api_key)
+    client = Groq(api_key=api_key, timeout=35.0, max_retries=1)
     with open(mp3_path, "rb") as audio_file:
         resp = client.audio.transcriptions.create(
             file=(Path(mp3_path).name, audio_file.read()),
@@ -838,7 +846,7 @@ def convert_words_language(
             ]
 
         # Chunk words in groups of up to 28 for guaranteed 1-to-1 indexed LLM translation
-        client = Groq(api_key=api_key)
+        client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
         chunk_size = 28
         result_words: List[Dict[str, Any]] = []
 
@@ -885,7 +893,7 @@ def convert_words_language(
 
     if caption_lang == "english" and api_key:
         try:
-            client = Groq(api_key=api_key)
+            client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
             # Group into natural phrases based on punctuation or silence gaps > 0.40s
             phrases: List[List[Dict[str, Any]]] = []
             curr_phrase: List[Dict[str, Any]] = []
@@ -1085,7 +1093,9 @@ def find_viral_highlights(
     fast_llm: bool = False,
 ) -> List[Dict[str, Any]]:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
-    client = Groq(api_key=api_key)
+    if not api_key:
+        raise RuntimeError("Groq API key missing for highlight scoring.")
+    client = Groq(api_key=api_key, timeout=35.0, max_retries=1)
     segments = transcript["segments"]
 
     if duration < min_dur + 5:
@@ -1265,6 +1275,7 @@ def analyze_video(
     max_dur: int = 55,
     temp_dir: str = "temp",
     status_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
     start_offset: float = 0.0,
     **kwargs: Any,
 ) -> Dict[str, Any]:
@@ -1276,19 +1287,26 @@ def analyze_video(
     2. STORY-ARC MODE (Default for Explainers / Podcasts):
        Pulls YouTube captions + heatmap in ~3s and runs 120B Story-Arc Director.
     """
-    def log(msg: str):
+    def log(msg: str, frac: Optional[float] = None):
         if status_cb:
             status_cb(msg)
+        if progress_cb and frac is not None:
+            progress_cb(max(0.0, min(1.0, frac)), msg)
 
     timings: Dict[str, float] = {}
     t_total = time.perf_counter()
 
     yt_meta = None
+    if start_offset <= 0.0 and _is_url(source):
+        start_offset = _parse_url_timestamp(source)
+
     if _is_url(source):
         log(
-            "⚡ Fast-fetching YouTube Stream Heatmap & HD info (~2.5s)..."
-            if fast_heatmap_mode
-            else "Fast-fetching YouTube transcript, heatmap & HD stream info (~3s)..."
+            "Fetching YouTube replay heatmap and HD metadata...",
+            0.15,
+        ) if fast_heatmap_mode else log(
+            "Fetching YouTube captions, heatmap, and stream metadata...",
+            0.15,
         )
         t0 = time.perf_counter()
         yt_meta = _fetch_youtube_fast_metadata(
@@ -1300,7 +1318,7 @@ def analyze_video(
 
     # FAST PATH: Instant YouTube Heatmap Peak Extraction (finishes Phase 1 in ~2.5-3.5s!)
     if fast_heatmap_mode and yt_meta and len(yt_meta.get("heatmap", [])) >= 5:
-        log("🔥 Stream Heatmap detected! Jumping straight to Top Most-Watched Peaks (0s scan)...")
+        log("Viewer replay heatmap found — jumping straight to top peaks...", 0.70)
         duration = yt_meta["duration"]
         energy_curve = _build_heatmap_or_pace_curve(duration, yt_meta["heatmap"], [])
         clips = _extract_heatmap_peak_clips(
@@ -1311,9 +1329,11 @@ def analyze_video(
             num_clips=num_clips,
             min_dur=min_dur,
             max_dur=max_dur,
+            min_start_sec=start_offset,
         )
         timings["scoring_s"] = 0.02
         timings["phase1_total_s"] = round(time.perf_counter() - t_total, 2)
+        log("Top replay moments selected.", 1.0)
         return {
             "audio_info": {
                 "job_id": uuid.uuid4().hex[:8],
@@ -1337,6 +1357,7 @@ def analyze_video(
 
     # FAST CAPTION PATH (if YouTube captions exist)
     if yt_meta and len(yt_meta.get("segments", [])) >= 4:
+        log("Captions loaded — computing audience pace curve...", 0.45)
         duration = yt_meta["duration"]
         energy_curve = _build_heatmap_or_pace_curve(duration, yt_meta["heatmap"], yt_meta["segments"])
         audio_info = {
@@ -1363,7 +1384,7 @@ def analyze_video(
             start_offset = _parse_url_timestamp(source)
 
         scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (180 if _is_url(source) else None)
-        log(f"Scanning fast {scan_cap or 'local'}s audio sample (offset={int(start_offset)}s)...")
+        log("Extracting 16 kHz mono audio track...", 0.25)
         t0 = time.perf_counter()
         audio_info = extract_compressed_audio(source, temp_dir=temp_dir, max_scan_seconds=scan_cap, start_offset=start_offset)
         if yt_meta:
@@ -1372,12 +1393,12 @@ def analyze_video(
             audio_info["title"] = yt_meta.get("title", "")
         timings["audio_extract_s"] = round(time.perf_counter() - t0, 2)
 
-        log("Computing Audio RMS Excitement curve...")
+        log("Profiling audio RMS excitement curve...", 0.40)
         t0 = time.perf_counter()
         energy_curve = compute_audio_energy(audio_info["mp3_path"])
         timings["audio_energy_s"] = round(time.perf_counter() - t0, 2)
 
-        log("Transcribing via Groq Whisper-v3-Turbo...")
+        log("Transcribing speech with Groq Whisper-v3-Turbo...", 0.55)
         t0 = time.perf_counter()
         transcript = transcribe_audio(audio_info["mp3_path"])
         timings["transcribe_s"] = round(time.perf_counter() - t0, 2)
@@ -1392,7 +1413,7 @@ def analyze_video(
                     w["start"] = round(w["start"] + actual_offset, 2)
                     w["end"] = round(w["end"] + actual_offset, 2)
 
-    log(f"Selecting top {num_clips} viral arcs ({'Fast 20B' if fast_heatmap_mode else '120B Story Director'})...")
+    log(f"Selecting top {num_clips} viral arcs ({'Fast 20B' if fast_heatmap_mode else '120B Story Director'})...", 0.78)
     t0 = time.perf_counter()
     dur_target = yt_meta["duration"] if (yt_meta and yt_meta.get("duration", 0) > 0) else (audio_info["duration"] + audio_info.get("start_offset", 0.0))
     clips = find_viral_highlights(
@@ -1411,6 +1432,7 @@ def analyze_video(
     )
     timings["scoring_s"] = round(time.perf_counter() - t0, 2)
     timings["phase1_total_s"] = round(time.perf_counter() - t_total, 2)
+    log("Highlight discovery complete.", 1.0)
 
     return {
         "audio_info": audio_info,

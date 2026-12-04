@@ -378,7 +378,7 @@ Generate a valid JSON object matching this exact structure:
 Respond ONLY with the JSON object. Do not include markdown codeblocks or extra text."""
 
     try:
-        client = Groq(api_key=api_key)
+        client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
         comp = client.chat.completions.create(
             model="openai/gpt-oss-20b",
             messages=[{"role": "user", "content": prompt}],
