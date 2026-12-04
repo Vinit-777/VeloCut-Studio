@@ -21,6 +21,7 @@ from audio_ai import (
     convert_words_language,
     generate_clip_metadata_from_words,
     ytdlp_base_cmd,
+    run_with_tree_timeout,
 )
 
 
@@ -1659,86 +1660,74 @@ def extract_video_segment(
     )
 
     if _is_url(source):
-        ff_timeout = max(90, int(duration * 2.5))
+        ff_timeout = max(75, int(duration * 2.5))
         # ---------------------------------------------------------------------
-        # Tier 1: Fresh Direct Stream URL extraction via Default Client + FFmpeg
-        # (Zero-risk of 403 / Error 152, cuts 48s in seconds without downloading whole video)
-        # ---------------------------------------------------------------------
-        for fmt_opt in ("bestvideo[height<=720]+bestaudio/best[height<=720]/best", "b/best"):
-            try:
-                g_cmd = [
-                    *ytdlp_base_cmd(),
-                    "--no-playlist", "--no-warnings",
-                    "-g",
-                    "-f", fmt_opt,
-                    source,
-                ]
-                g_res = subprocess.run(g_cmd, capture_output=True, text=True, timeout=60)
-                if g_res.returncode == 0 and g_res.stdout.strip():
-                    stream_urls = [u.strip() for u in g_res.stdout.strip().splitlines() if u.strip().startswith("http")]
-                    if stream_urls:
-                        if len(stream_urls) >= 2:
-                            ff_cmd = [
-                                "ffmpeg", "-y", "-v", "error",
-                                "-user_agent", ua,
-                                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                                "-ss", f"{start:.3f}", "-i", stream_urls[0],
-                                "-user_agent", ua,
-                                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                                "-ss", f"{start:.3f}", "-i", stream_urls[1],
-                                "-t", f"{duration:.3f}",
-                                "-map", "0:v:0", "-map", "1:a:0",
-                                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-b:a", "192k",
-                                "-avoid_negative_ts", "make_zero",
-                                out_path,
-                            ]
-                        else:
-                            ff_cmd = [
-                                "ffmpeg", "-y", "-v", "error",
-                                "-user_agent", ua,
-                                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                                "-ss", f"{start:.3f}", "-i", stream_urls[0],
-                                "-t", f"{duration:.3f}",
-                                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-b:a", "192k",
-                                "-avoid_negative_ts", "make_zero",
-                                out_path,
-                            ]
-                        ff_res = subprocess.run(ff_cmd, capture_output=True, timeout=ff_timeout)
-                        if ff_res.returncode == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 25000:
-                            return out_path
-            except Exception:
-                pass
-
-        # ---------------------------------------------------------------------
-        # Tier 2: Existing direct_mp4 from analysis if valid
+        # Tier 1: Prefetched 720p direct_mp4 from Phase 1 (saves ~12s yt-dlp -g!)
         # ---------------------------------------------------------------------
         if isinstance(direct_mp4, dict) and direct_mp4.get("v") and direct_mp4.get("a"):
-            try:
-                ff_fast = [
-                    "ffmpeg", "-y", "-v", "error",
-                    "-user_agent", ua,
-                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                    "-ss", f"{start:.3f}", "-i", direct_mp4["v"],
-                    "-user_agent", ua,
-                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                    "-ss", f"{start:.3f}", "-i", direct_mp4["a"],
-                    "-t", f"{duration:.3f}",
-                    "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-avoid_negative_ts", "make_zero",
-                    out_path,
-                ]
-                res = subprocess.run(ff_fast, capture_output=True, timeout=ff_timeout)
-                if res.returncode == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 25000:
-                    return out_path
-            except Exception:
-                pass
+            ff_fast = [
+                "ffmpeg", "-y", "-v", "error",
+                "-user_agent", ua,
+                "-ss", f"{start:.3f}", "-i", direct_mp4["v"],
+                "-user_agent", ua,
+                "-ss", f"{start:.3f}", "-i", direct_mp4["a"],
+                "-t", f"{duration:.3f}",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-avoid_negative_ts", "make_zero",
+                out_path,
+            ]
+            f_rc, _, _ = run_with_tree_timeout(ff_fast, timeout_s=ff_timeout)
+            if f_rc == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 25000:
+                return out_path
 
         # ---------------------------------------------------------------------
-        # Tier 3: yt-dlp --download-sections with standard client & clean format
+        # Tier 2: Fresh Direct Stream URL extraction via Default Client + FFmpeg
+        # ---------------------------------------------------------------------
+        for fmt_opt in ("bestvideo[height<=720]+bestaudio/best[height<=720]/best", "b/best"):
+            g_cmd = [
+                *ytdlp_base_cmd(),
+                "--no-playlist", "--no-warnings",
+                "-g",
+                "-f", fmt_opt,
+                source,
+            ]
+            g_rc, g_out, _ = run_with_tree_timeout(g_cmd, timeout_s=45)
+            if g_rc == 0 and g_out.strip():
+                stream_urls = [u.strip() for u in g_out.strip().splitlines() if u.strip().startswith("http")]
+                if stream_urls:
+                    if len(stream_urls) >= 2:
+                        ff_cmd = [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-user_agent", ua,
+                            "-ss", f"{start:.3f}", "-i", stream_urls[0],
+                            "-user_agent", ua,
+                            "-ss", f"{start:.3f}", "-i", stream_urls[1],
+                            "-t", f"{duration:.3f}",
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "192k",
+                            "-avoid_negative_ts", "make_zero",
+                            out_path,
+                        ]
+                    else:
+                        ff_cmd = [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-user_agent", ua,
+                            "-ss", f"{start:.3f}", "-i", stream_urls[0],
+                            "-t", f"{duration:.3f}",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "192k",
+                            "-avoid_negative_ts", "make_zero",
+                            out_path,
+                        ]
+                    f_rc, _, _ = run_with_tree_timeout(ff_cmd, timeout_s=ff_timeout)
+                    if f_rc == 0 and Path(out_path).exists() and Path(out_path).stat().st_size > 25000:
+                        return out_path
+
+        # ---------------------------------------------------------------------
+        # Tier 3: yt-dlp --download-sections with safe process-tree timeout
         # ---------------------------------------------------------------------
         raw_dl = str(Path(out_path).with_name(Path(out_path).stem + "_dl.mp4"))
         last_dl_err = ""
@@ -1754,14 +1743,14 @@ def extract_video_segment(
                 "-o", raw_dl,
                 source,
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=max(80, int(duration * 3.0)))
-            if res.stderr:
-                last_dl_err = res.stderr.strip()
+            d_rc, _, d_err = run_with_tree_timeout(cmd, timeout_s=max(75, int(duration * 3.0)))
+            if d_err:
+                last_dl_err = d_err.strip()
             dl_matches = [
                 m for m in _glob.glob(str(Path(out_path).with_name(Path(out_path).stem + "_dl.*")))
                 if Path(m).stat().st_size > 20000
             ]
-            if res.returncode == 0 and dl_matches:
+            if d_rc == 0 and dl_matches:
                 raw_file = dl_matches[0]
                 subprocess.run(
                     [

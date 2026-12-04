@@ -28,6 +28,24 @@ from hybrid_ai import (
 load_dotenv()
 
 
+def run_with_tree_timeout(cmd: List[str], timeout_s: int = 45) -> Tuple[int, str, str]:
+    """Run subprocess safely and kill entire child process tree on timeout (Windows-safe)."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=3)
+        except Exception:
+            pass
+        return 124, "", f"Command timed out after {timeout_s}s"
+
+
 def ytdlp_base_cmd() -> List[str]:
     """Always auto-use cookies.txt if present (keeps YouTube bot-bypass working!)."""
     try:
@@ -344,12 +362,12 @@ def _fetch_youtube_fast_metadata(
         "--no-warnings",
         url,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if res.returncode != 0 or not res.stdout.strip():
+    rc, out, _ = run_with_tree_timeout(cmd, timeout_s=35)
+    if rc != 0 or not out.strip():
         return None
 
     try:
-        info = json.loads(res.stdout)
+        info = json.loads(out)
     except json.JSONDecodeError:
         return None
 
@@ -404,11 +422,20 @@ def _fetch_youtube_fast_metadata(
         reverse=True,
     )
 
+    direct_audio_url = audios[0]["url"] if audios else None
+    if not direct_audio_url:
+        prog = [
+            f for f in formats
+            if f.get("url") and f.get("acodec") not in (None, "none") and f.get("protocol") in ("https", "http")
+        ]
+        if prog:
+            direct_audio_url = prog[0]["url"]
+
     direct_hd = None
-    if hd_videos and audios:
+    if hd_videos and direct_audio_url:
         direct_hd = {
             "v": hd_videos[0]["url"],
-            "a": audios[0]["url"],
+            "a": direct_audio_url,
             "height": int(hd_videos[0].get("height") or 720),
         }
 
@@ -443,6 +470,7 @@ def _fetch_youtube_fast_metadata(
         "was_live": was_live,
         "segments": segments,
         "direct_mp4": direct_hd,
+        "direct_audio": direct_audio_url,
         "http_headers": http_headers,
     }
 
@@ -584,6 +612,8 @@ def extract_compressed_audio(
     max_scan_seconds: Optional[float] = None,
     job_id: Optional[str] = None,
     start_offset: float = 0.0,
+    direct_audio_url: Optional[str] = None,
+    http_headers: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     import glob as _glob
@@ -594,70 +624,118 @@ def extract_compressed_audio(
     if start_offset <= 0.0 and _is_url(source):
         start_offset = _parse_url_timestamp(source)
 
+    def _cleanup_raw() -> None:
+        for old_f in _glob.glob(str(Path(temp_dir) / f"{job_id}_raw.*")):
+            try:
+                Path(old_f).unlink()
+            except OSError:
+                pass
+
     if _is_url(source):
         cap_s = int(max_scan_seconds or 180)
         start_s = int(max(0.0, start_offset))
         end_s = start_s + cap_s
         raw_tmpl = str(Path(temp_dir) / f"{job_id}_raw.%(ext)s")
+        matches: List[str] = []
+        last_err = ""
+        ua = (http_headers or {}).get(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        )
 
-        # Tier 1: Fast audio section download with flexible format (ba/b)
-        cmd1 = [
-            *ytdlp_base_cmd(),
-            "--download-sections", f"*{start_s}-{end_s}",
-            "-f", "ba/b",
-            "--no-playlist", "--no-warnings",
-            "-o", raw_tmpl,
-            source,
-        ]
-        res = subprocess.run(cmd1, capture_output=True, text=True, timeout=55)
-        matches = [m for m in _glob.glob(str(Path(temp_dir) / f"{job_id}_raw.*")) if Path(m).stat().st_size > 2000]
-
-        if res.returncode != 0 or not matches:
-            for old_f in _glob.glob(str(Path(temp_dir) / f"{job_id}_raw.*")):
-                try:
-                    Path(old_f).unlink()
-                except OSError:
-                    pass
-            # Tier 2: Flexible best stream (b/best)
-            cmd2 = [
-                *ytdlp_base_cmd(),
-                "--download-sections", f"*{start_s}-{end_s}",
-                "-f", "b/best",
-                "--no-playlist", "--no-warnings",
-                "-o", raw_tmpl,
-                source,
-            ]
-            res = subprocess.run(cmd2, capture_output=True, text=True, timeout=55)
-            matches = [m for m in _glob.glob(str(Path(temp_dir) / f"{job_id}_raw.*")) if Path(m).stat().st_size > 2000]
-
-        # Tier 3: Direct stream slice via FFmpeg if download-sections failed
-        if not matches:
+        # Tier 0: Ultra-fast HTTP Range download on direct CDN audio URL (~0.9s vs >55s stall)
+        if direct_audio_url and (start_s + cap_s) <= 320:
             try:
-                g_cmd = [*ytdlp_base_cmd(), "--no-playlist", "-g", "-f", "ba/b", source]
-                g_res = subprocess.run(g_cmd, capture_output=True, text=True, timeout=20)
-                if g_res.returncode == 0 and g_res.stdout.strip():
-                    stream_u = g_res.stdout.strip().splitlines()[0].strip()
-                    direct_raw = str(Path(temp_dir) / f"{job_id}_raw.m4a")
-                    ff = [
-                        "ffmpeg", "-y", "-v", "error",
-                        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
-                        "-ss", f"{start_s:.1f}",
-                        "-i", stream_u,
-                        "-t", f"{cap_s:.1f}",
-                        "-vn", "-c:a", "copy",
-                        direct_raw,
-                    ]
-                    f_res = subprocess.run(ff, capture_output=True, timeout=30)
-                    if f_res.returncode == 0 and Path(direct_raw).exists() and Path(direct_raw).stat().st_size > 2000:
-                        matches = [direct_raw]
-            except Exception:
-                pass
+                byte_budget = max(2_800_000, min(8_500_000, int((start_s + cap_s + 20) * 24_000)))
+                hdrs = {"User-Agent": ua, "Range": f"bytes=0-{byte_budget}"}
+                if http_headers and http_headers.get("Referer"):
+                    hdrs["Referer"] = http_headers["Referer"]
+                req = urllib.request.Request(direct_audio_url, headers=hdrs)
+                raw_bin = str(Path(temp_dir) / f"{job_id}_raw.bin")
+                with urllib.request.urlopen(req, timeout=16.0) as resp:
+                    if getattr(resp, "status", 200) in (200, 206):
+                        with open(raw_bin, "wb") as out_f:
+                            out_f.write(resp.read())
+                if Path(raw_bin).exists() and Path(raw_bin).stat().st_size > 20_000:
+                    raw_dur = _get_media_duration(raw_bin)
+                    if raw_dur >= min(15.0, float(cap_s) * 0.35) and (start_s == 0 or raw_dur > start_s + 10.0):
+                        matches = [raw_bin]
+            except Exception as exc:
+                last_err = str(exc)
+
+        source_type = "youtube_range" if matches else "youtube_window"
+
+        # Tier 1: Direct FFmpeg seek on known direct CDN audio URL (skips yt-dlp re-extraction)
+        if not matches and direct_audio_url:
+            _cleanup_raw()
+            direct_raw = str(Path(temp_dir) / f"{job_id}_raw.m4a")
+            ff_direct = [
+                "ffmpeg", "-y", "-v", "error",
+                "-user_agent", ua,
+                "-ss", f"{start_s:.1f}",
+                "-i", direct_audio_url,
+                "-t", f"{cap_s:.1f}",
+                "-vn", "-c:a", "copy",
+                direct_raw,
+            ]
+            f_rc, _, f_err = run_with_tree_timeout(ff_direct, timeout_s=18)
+            if f_rc == 0 and Path(direct_raw).exists() and Path(direct_raw).stat().st_size > 2000:
+                matches = [direct_raw]
+                source_type = "youtube_window"
+            elif f_err:
+                last_err = f_err
+
+        # Tier 2: Compact audio section download (safe process-tree timeout, never throws)
+        # Note: mid-video seeks (start_s > 60) seek much faster on HLS/progressive b/best than DASH 140/249.
+        if not matches:
+            fmt_order = ("b/best", "249/140/ba/b") if start_s > 60 else ("249/140/ba/b", "b/best")
+            for fmt_expr in fmt_order:
+                _cleanup_raw()
+                cmd_sec = [
+                    *ytdlp_base_cmd(),
+                    "--download-sections", f"*{start_s}-{end_s}",
+                    "-f", fmt_expr,
+                    "--no-playlist", "--no-warnings",
+                    "-o", raw_tmpl,
+                    source,
+                ]
+                rc_s, _, err_s = run_with_tree_timeout(cmd_sec, timeout_s=45)
+                if err_s:
+                    last_err = err_s
+                matches = [m for m in _glob.glob(str(Path(temp_dir) / f"{job_id}_raw.*")) if Path(m).stat().st_size > 2000]
+                if rc_s == 0 and matches:
+                    source_type = "youtube_window"
+                    break
+
+        # Tier 3: Fresh direct stream URL lookup + FFmpeg slice
+        if not matches:
+            _cleanup_raw()
+            g_cmd = [*ytdlp_base_cmd(), "--no-playlist", "-g", "-f", "249/140/ba/b", source]
+            g_rc, g_out, g_err = run_with_tree_timeout(g_cmd, timeout_s=22)
+            if g_rc == 0 and g_out.strip():
+                stream_u = g_out.strip().splitlines()[0].strip()
+                direct_raw = str(Path(temp_dir) / f"{job_id}_raw.m4a")
+                ff_g = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-user_agent", ua,
+                    "-ss", f"{start_s:.1f}",
+                    "-i", stream_u,
+                    "-t", f"{cap_s:.1f}",
+                    "-vn", "-c:a", "copy",
+                    direct_raw,
+                ]
+                f_rc, _, f_err = run_with_tree_timeout(ff_g, timeout_s=28)
+                if f_rc == 0 and Path(direct_raw).exists() and Path(direct_raw).stat().st_size > 2000:
+                    matches = [direct_raw]
+                    source_type = "youtube_window"
+                elif f_err:
+                    last_err = f_err
+            elif g_err:
+                last_err = g_err
 
         if not matches:
-            last_err = res.stderr.strip() if ("res" in locals() and res.stderr) else "Could not download audio stream"
-            raise RuntimeError(f"yt-dlp audio fetch failed: {last_err}")
+            raise RuntimeError(f"yt-dlp audio fetch failed: {last_err or 'Could not download audio stream'}")
         input_media = matches[0]
-        source_type = "youtube_window"
     else:
         if not Path(source).exists():
             raise FileNotFoundError(f"Local file not found: {source}")
@@ -665,14 +743,14 @@ def extract_compressed_audio(
         source_type = "local"
 
     ff_cmd = ["ffmpeg", "-y", "-v", "error"]
-    if start_offset > 0.0 and source_type == "local":
+    if start_offset > 0.0 and source_type in ("local", "youtube_range"):
         ff_cmd += ["-ss", f"{start_offset:.1f}"]
     ff_cmd += ["-i", input_media]
     if max_scan_seconds:
         ff_cmd += ["-t", f"{max_scan_seconds:.1f}"]
     ff_cmd += ["-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", mp3_path]
-    ff_res = subprocess.run(ff_cmd, capture_output=True)
-    if ff_res.returncode != 0 or not Path(mp3_path).exists() or Path(mp3_path).stat().st_size < 1000:
+    ff_rc, _, _ = run_with_tree_timeout(ff_cmd, timeout_s=45)
+    if ff_rc != 0 or not Path(mp3_path).exists() or Path(mp3_path).stat().st_size < 1000:
         dur_raw = _get_media_duration(input_media) or (max_scan_seconds or 30.0)
         dur = min(dur_raw, max_scan_seconds or 180.0)
         subprocess.run(
@@ -1402,7 +1480,7 @@ def analyze_video(
         t0 = time.perf_counter()
         yt_meta = _fetch_youtube_fast_metadata(
             source,
-            prefer_720p=fast_heatmap_mode,
+            prefer_720p=True,
             skip_subtitles=fast_heatmap_mode,
         )
         timings["meta_subs_s"] = round(time.perf_counter() - t0, 2)
@@ -1449,6 +1527,7 @@ def analyze_video(
     vad_per_sec: Optional[List[float]] = None
     pause_times: Optional[List[float]] = None
     presence_sec: Optional[List[float]] = None
+    window_shift_s: float = 0.0
 
     # FAST CAPTION PATH (if YouTube captions exist)
     if yt_meta and len(yt_meta.get("segments", [])) >= 4:
@@ -1481,7 +1560,18 @@ def analyze_video(
         scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (180 if _is_url(source) else None)
         log("Extracting 16 kHz mono audio & Silero VAD profile...", 0.25)
         t0 = time.perf_counter()
-        audio_info = extract_compressed_audio(source, temp_dir=temp_dir, max_scan_seconds=scan_cap, start_offset=start_offset)
+        prefetched_audio_url = (
+            (yt_meta.get("direct_audio") or (yt_meta.get("direct_mp4") or {}).get("a"))
+            if yt_meta else None
+        )
+        audio_info = extract_compressed_audio(
+            source,
+            temp_dir=temp_dir,
+            max_scan_seconds=scan_cap,
+            start_offset=start_offset,
+            direct_audio_url=prefetched_audio_url,
+            http_headers=yt_meta.get("http_headers") if yt_meta else None,
+        )
         if yt_meta:
             audio_info["direct_mp4"] = yt_meta.get("direct_mp4")
             audio_info["http_headers"] = yt_meta.get("http_headers", {})
@@ -1500,6 +1590,7 @@ def analyze_video(
         except Exception:
             vad_per_sec, pause_times, presence_sec = None, None, None
         timings["audio_energy_s"] = round(time.perf_counter() - t0, 2)
+        window_shift_s = float(audio_info.get("start_offset", 0.0) or 0.0)
 
         # Ultra-fast Local LightGBM + Silero VAD shortcut for long local files or local_gpu mode!
         if engine_mode == "local_gpu" or (fast_heatmap_mode and float(audio_info["duration"]) > 110.0):
@@ -1514,18 +1605,13 @@ def analyze_video(
             timings["transcribe_s"] = round(time.perf_counter() - t0, 2)
             needs_word_sync = False
 
-            actual_offset = audio_info.get("start_offset", 0.0)
-            if actual_offset > 0.0:
-                for seg in transcript.get("segments", []):
-                    seg["start"] = round(seg["start"] + actual_offset, 2)
-                    seg["end"] = round(seg["end"] + actual_offset, 2)
-                    for w in seg.get("words", []):
-                        w["start"] = round(w["start"] + actual_offset, 2)
-                        w["end"] = round(w["end"] + actual_offset, 2)
-
     log(f"Selecting top {num_clips} viral arcs (Hybrid LightGBM + LLM)...", 0.78)
     t0 = time.perf_counter()
-    dur_target = yt_meta["duration"] if (yt_meta and yt_meta.get("duration", 0) > 0) else (audio_info["duration"] + audio_info.get("start_offset", 0.0))
+    # Keep scoring duration matched to the actual analyzed span (not full 1hr+ video when scanning a window)
+    if audio_info.get("source_type") in ("youtube_fast_subs", "youtube_heatmap_instant"):
+        dur_target = yt_meta["duration"] if (yt_meta and yt_meta.get("duration", 0) > 0) else audio_info["duration"]
+    else:
+        dur_target = float(audio_info["duration"])
     clips = find_viral_highlights(
         transcript=transcript,
         energy_curve=energy_curve,
@@ -1544,6 +1630,16 @@ def analyze_video(
         pause_times=pause_times,
         presence_per_sec=presence_sec,
     )
+    if window_shift_s > 0.0:
+        for seg in transcript.get("segments", []):
+            seg["start"] = round(float(seg["start"]) + window_shift_s, 2)
+            seg["end"] = round(float(seg["end"]) + window_shift_s, 2)
+            for w in seg.get("words", []):
+                w["start"] = round(float(w["start"]) + window_shift_s, 2)
+                w["end"] = round(float(w["end"]) + window_shift_s, 2)
+        for c in clips:
+            c["start"] = round(float(c["start"]) + window_shift_s, 2)
+            c["end"] = round(float(c["end"]) + window_shift_s, 2)
     timings["scoring_s"] = round(time.perf_counter() - t0, 2)
     timings["phase1_total_s"] = round(time.perf_counter() - t_total, 2)
     log("Highlight discovery complete.", 1.0)
