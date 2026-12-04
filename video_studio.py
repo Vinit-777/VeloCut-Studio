@@ -23,6 +23,7 @@ from audio_ai import (
     ytdlp_base_cmd,
     run_with_tree_timeout,
 )
+from hybrid_ai import sanitize_word_timestamps
 
 
 # =============================================================================
@@ -540,6 +541,7 @@ def _build_viral_caption_timeline(
     assets_dir: str = "assets",
     enable_emojis: bool = True,
 ) -> List[Dict[str, Any]]:
+    words = sanitize_word_timestamps(words or [])
     if not words:
         return []
 
@@ -562,7 +564,8 @@ def _build_viral_caption_timeline(
             continue
         is_latin = not any(ord(c) > 255 for c in raw_tok)
         tok = (raw_tok.upper() if use_upper else raw_tok) if is_latin else raw_tok
-        st_lead = max(0.0, float(w["start"]) - 0.06)
+        # ~100ms perceptual early lead matches Whisper centroid timestamps to visible lip movement
+        st_lead = max(0.0, float(w["start"]) - 0.10)
         item = {"word": tok, "start": st_lead, "end": float(w["end"])}
         gap = (item["start"] - cur[-1]["end"]) if cur else 0.0
         if cur and (len(cur) >= max_words_chunk or char_len + len(tok) > 15 or gap > 0.58):
@@ -620,12 +623,14 @@ def _build_viral_caption_timeline(
         canvas_w = 710
         canvas_h = max_h + 96
 
+        next_chunk_start = chunks[c_idx + 1][0]["start"] if (c_idx + 1 < len(chunks)) else clip_duration
+
         for idx, active_item in enumerate(chunk):
             w_start = max(0.0, active_item["start"])
             if idx + 1 < len(chunk):
-                w_end = max(w_start + 0.06, chunk[idx + 1]["start"])
+                w_end = max(w_start + 0.05, chunk[idx + 1]["start"])
             else:
-                w_end = max(w_start + 0.14, active_item["end"] + 0.06)
+                w_end = min(next_chunk_start - 0.005, max(w_start + 0.12, active_item["end"]))
             w_end = min(clip_duration, w_end)
             if w_end <= w_start:
                 continue
@@ -1673,7 +1678,9 @@ def extract_video_segment(
                 "-ss", f"{start:.3f}", "-i", direct_mp4["a"],
                 "-t", f"{duration:.3f}",
                 "-map", "0:v:0", "-map", "1:a:0",
+                "-fps_mode", "cfr",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                "-af", "aresample=async=1:first_pts=0",
                 "-c:a", "aac", "-b:a", "192k",
                 "-avoid_negative_ts", "make_zero",
                 out_path,
@@ -1706,7 +1713,9 @@ def extract_video_segment(
                             "-ss", f"{start:.3f}", "-i", stream_urls[1],
                             "-t", f"{duration:.3f}",
                             "-map", "0:v:0", "-map", "1:a:0",
+                            "-fps_mode", "cfr",
                             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            "-af", "aresample=async=1:first_pts=0",
                             "-c:a", "aac", "-b:a", "192k",
                             "-avoid_negative_ts", "make_zero",
                             out_path,
@@ -1717,7 +1726,9 @@ def extract_video_segment(
                             "-user_agent", ua,
                             "-ss", f"{start:.3f}", "-i", stream_urls[0],
                             "-t", f"{duration:.3f}",
+                            "-fps_mode", "cfr",
                             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                            "-af", "aresample=async=1:first_pts=0",
                             "-c:a", "aac", "-b:a", "192k",
                             "-avoid_negative_ts", "make_zero",
                             out_path,
@@ -1756,11 +1767,14 @@ def extract_video_segment(
                     [
                         "ffmpeg", "-y", "-v", "error",
                         "-i", raw_file,
+                        "-fps_mode", "cfr",
                         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                        "-af", "aresample=async=1:first_pts=0",
                         "-c:a", "aac", "-b:a", "192k",
                         "-avoid_negative_ts", "make_zero",
                         out_path,
                     ],
+                    stdin=subprocess.DEVNULL,
                     check=True,
                 )
                 for m in dl_matches:
@@ -1870,6 +1884,18 @@ def render_viral_reel(
     updated_meta: Dict[str, str] = {}
     need_word_stage = bool(show_captions or clip_data.get("needs_word_sync") or clip_data.get("needs_title_from_clip"))
 
+    def _words_look_healthy(wlist: List[Dict[str, Any]], expected_dur: float) -> bool:
+        if not wlist or len(wlist) < max(4, int(expected_dur * 0.9)):
+            return False
+        prev_s = -1.0
+        for item in wlist:
+            ws = float(item.get("start", 0.0))
+            we = float(item.get("end", ws))
+            if ws < prev_s - 0.05 or (we - ws) > 1.8:
+                return False
+            prev_s = ws
+        return True
+
     def _run_word_stage() -> Tuple[List[Dict[str, Any]], float, Dict[str, str], float]:
         t_w0 = time.perf_counter()
         if not need_word_stage:
@@ -1877,7 +1903,13 @@ def render_viral_reel(
         local_words = list(clip_words)
         local_dur = target_dur
         local_meta: Dict[str, str] = {}
-        if clip_data.get("needs_word_sync") or not local_words:
+        # Always re-anchor remote stream cuts to seg_path's exact audio, or when Phase 1 words have gaps/glitches
+        force_seg_resync = bool(
+            clip_data.get("needs_word_sync")
+            or _is_url(source)
+            or not _words_look_healthy(local_words, target_dur)
+        )
+        if force_seg_resync:
             try:
                 sync_res = transcribe_and_snap_clip(
                     seg_path,
@@ -1891,7 +1923,7 @@ def render_viral_reel(
                 clip_data["words"] = local_words
                 clip_data["needs_word_sync"] = False
             except Exception:
-                local_words = local_words or []
+                local_words = sanitize_word_timestamps(local_words)
         else:
             if local_words and local_words[0].get("start", 0) > 4.0 and local_words[0].get("start", 0) >= float(clip_data.get("start", 0)) - 1.5:
                 c_start = float(clip_data.get("start", 0))
@@ -1903,7 +1935,7 @@ def render_viral_reel(
                     }
                     for w in local_words
                 ]
-            local_words = convert_words_language(local_words, caption_lang=caption_lang)
+            local_words = convert_words_language(sanitize_word_timestamps(local_words), caption_lang=caption_lang)
             clip_data["words"] = local_words
             if local_words:
                 local_dur = max(10.0, min(target_dur + 3.0, local_words[-1]["end"] + 0.40))
@@ -1987,9 +2019,9 @@ def render_viral_reel(
     # 5. CRISP HQ FFmpeg Export
     use_nvenc = check_nvenc_available()
     v_enc_args = (
-        ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p"]
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-maxrate", "8M", "-bufsize", "12M", "-pix_fmt", "yuv420p"]
         if use_nvenc
-        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p"]
+        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p"]
     )
 
     out_w, out_h = 720, 1280

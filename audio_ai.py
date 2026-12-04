@@ -21,6 +21,7 @@ from hybrid_ai import (
     decode_audio_pcm_16k,
     extract_window_features,
     propose_ml_candidate_windows,
+    sanitize_word_timestamps,
     score_window_with_ml,
     transcribe_local_whisper,
 )
@@ -884,6 +885,7 @@ def transcribe_audio(mp3_path: str, engine_mode: str = "auto") -> Dict[str, Any]
                         "end": round(seg["start"] + (i + 1) * step, 3),
                     })
 
+        words = sanitize_word_timestamps(words)
         return {
             "language": _get(resp, "language", "en"),
             "text": _get(resp, "text", ""),
@@ -942,6 +944,7 @@ def convert_words_language(
     words: List[Dict[str, Any]],
     caption_lang: str = "hinglish",
 ) -> List[Dict[str, Any]]:
+    words = sanitize_word_timestamps(words)
     if not words or caption_lang == "native":
         return words
 
@@ -1017,16 +1020,17 @@ def convert_words_language(
             for i, w in enumerate(words):
                 curr_phrase.append(w)
                 txt = str(w.get("word", "")).strip()
-                has_punct = bool(txt and txt[-1] in ".?!।")
-                is_gap = (i + 1 < len(words) and (words[i + 1]["start"] - w["end"]) >= 0.40)
-                is_long = len(curr_phrase) >= 12
+                has_punct = bool(txt and txt[-1] in ".?!।,;:")
+                is_gap = (i + 1 < len(words) and (words[i + 1]["start"] - w["end"]) >= 0.22)
+                span_s = float(w["end"]) - float(curr_phrase[0]["start"])
+                is_long = len(curr_phrase) >= 5 or span_s >= 2.0
                 if has_punct or is_gap or is_long or (i + 1 == len(words)):
                     phrases.append(curr_phrase)
                     curr_phrase = []
 
             phrase_texts = {str(k): " ".join(str(w["word"]).strip() for w in p) for k, p in enumerate(phrases)}
             prompt = (
-                "Translate each numbered spoken phrase into punchy, natural conversational English "
+                "Translate each numbered spoken phrase into tight, natural English matching the spoken length "
                 "for short-form Instagram Reels / YouTube Shorts captions.\n"
                 f"Return a JSON object with the EXACT same keys '0' through '{len(phrases) - 1}': {{\"0\": \"...\", ...}}\n\n"
                 f"INPUT PHRASES:\n{json.dumps(phrase_texts, ensure_ascii=False)}"
@@ -1044,18 +1048,31 @@ def convert_words_language(
             for k, p in enumerate(phrases):
                 en_sentence = str(trans_map.get(str(k), "")).strip()
                 tokens = en_sentence.split() if en_sentence else [w["word"] for w in p]
-                t_start = p[0]["start"]
-                t_end = p[-1]["end"]
-                dur = max(0.12, t_end - t_start)
-                step = dur / max(1, len(tokens))
+                # Map translated tokens proportionally onto actual active word intervals inside the micro-phrase
+                src_spans = [(float(sw["start"]), max(float(sw["start"]) + 0.06, float(sw["end"]))) for sw in p]
+                src_durs = [e - s for s, e in src_spans]
+                tot_active = max(0.12, sum(src_durs))
+
+                def _active_t(frac: float) -> float:
+                    target_a = max(0.0, min(tot_active, frac * tot_active))
+                    acc = 0.0
+                    for (ss, ee), dd in zip(src_spans, src_durs):
+                        if acc + dd >= target_a - 1e-6:
+                            return ss + (target_a - acc)
+                        acc += dd
+                    return src_spans[-1][1]
+
+                n_tok = max(1, len(tokens))
                 for j, tok in enumerate(tokens):
+                    ts = _active_t(j / n_tok)
+                    te = max(ts + 0.06, _active_t((j + 1) / n_tok))
                     en_words.append({
                         "word": tok,
-                        "start": round(t_start + j * step, 3),
-                        "end": round(t_start + (j + 1) * step, 3),
+                        "start": round(ts, 3),
+                        "end": round(te, 3),
                     })
             if en_words:
-                return en_words
+                return sanitize_word_timestamps(en_words)
         except Exception:
             pass
 
@@ -1063,6 +1080,107 @@ def convert_words_language(
         {"word": _devanagari_to_hinglish_fallback(w["word"]), "start": w["start"], "end": w["end"]}
         for w in words
     ]
+
+
+def _transcribe_vad_chunked(
+    mp3_path: str,
+    file_dur: float,
+    temp_dir: str,
+    engine_mode: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Split >22s clips at Silero VAD silence boundaries into <=21s chunks run in parallel.
+    Eliminates Whisper's 25-30s context degradation and trailing word-drop stalls.
+    """
+    import concurrent.futures
+
+    if file_dur <= 22.0:
+        return transcribe_audio(mp3_path, engine_mode=engine_mode)
+
+    pause_times: List[float] = []
+    try:
+        pcm = decode_audio_pcm_16k(mp3_path)
+        vad_info = analyze_silero_vad(mp3_path, samples_16k=pcm)
+        pause_times = [float(p) for p in (vad_info.get("pause_times") or [])]
+    except Exception:
+        pause_times = []
+
+    cuts: List[float] = [0.0]
+    cur = 0.0
+    while (file_dur - cur) > 22.0:
+        target = cur + 18.0
+        cands = [p for p in pause_times if (cur + 11.0) <= p <= min(file_dur - 5.0, cur + 21.5)]
+        nxt = min(cands, key=lambda p: abs(p - target)) if cands else min(file_dur, cur + 18.5)
+        if nxt <= cur + 4.0:
+            break
+        cuts.append(round(nxt, 3))
+        cur = nxt
+    cuts.append(round(file_dur, 3))
+
+    if len(cuts) <= 2:
+        return transcribe_audio(mp3_path, engine_mode=engine_mode)
+
+    chunk_files: List[Tuple[float, str]] = []
+    uid = uuid.uuid4().hex[:6]
+    try:
+        for idx in range(len(cuts) - 1):
+            cs, ce = cuts[idx], cuts[idx + 1]
+            cpath = str(Path(temp_dir) / f"chk_{uid}_{idx}.mp3")
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{cs:.3f}", "-i", mp3_path,
+                    "-t", f"{max(0.5, ce - cs):.3f}",
+                    "-c:a", "copy", cpath,
+                ],
+                stdin=subprocess.DEVNULL,
+                check=True,
+            )
+            chunk_files.append((cs, cpath))
+
+        def _do_chunk(item: Tuple[float, str]) -> Tuple[float, Dict[str, Any]]:
+            cs, cp = item
+            return cs, transcribe_audio(cp, engine_mode=engine_mode)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(chunk_files))) as pool:
+            chunk_results = list(pool.map(_do_chunk, chunk_files))
+
+        merged_words: List[Dict[str, Any]] = []
+        merged_segs: List[Dict[str, Any]] = []
+        texts: List[str] = []
+        eng_name = ""
+        lang = "en"
+        for cs, cres in chunk_results:
+            eng_name = eng_name or str(cres.get("engine", ""))
+            lang = str(cres.get("language", lang))
+            if cres.get("text"):
+                texts.append(str(cres["text"]).strip())
+            for sg in cres.get("segments", []):
+                merged_segs.append({
+                    "start": round(float(sg["start"]) + cs, 2),
+                    "end": round(float(sg["end"]) + cs, 2),
+                    "text": sg["text"],
+                })
+            for w in cres.get("words", []):
+                merged_words.append({
+                    "word": w["word"],
+                    "start": round(float(w["start"]) + cs, 3),
+                    "end": round(float(w["end"]) + cs, 3),
+                })
+
+        return {
+            "language": lang,
+            "text": " ".join(texts),
+            "words": sanitize_word_timestamps(merged_words),
+            "segments": merged_segs,
+            "engine": eng_name or "VAD-Chunked Hybrid ASR",
+        }
+    finally:
+        for _, cp in chunk_files:
+            try:
+                Path(cp).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def transcribe_and_snap_clip(
@@ -1082,11 +1200,12 @@ def transcribe_and_snap_clip(
                 "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
                 tmp_mp3,
             ],
+            stdin=subprocess.DEVNULL,
             check=True,
         )
         file_dur = _get_media_duration(tmp_mp3)
-        res = transcribe_audio(tmp_mp3, engine_mode=engine_mode)
-        raw_words = res.get("words", [])
+        res = _transcribe_vad_chunked(tmp_mp3, file_dur, temp_dir=temp_dir, engine_mode=engine_mode)
+        raw_words = sanitize_word_timestamps(res.get("words", []))
         raw_segs = res.get("segments", [])
 
         clean_end = _find_clean_sentence_end(raw_segs, raw_words, target_dur, file_dur)

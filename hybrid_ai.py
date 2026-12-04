@@ -630,6 +630,60 @@ def _get_local_whisper_model(model_size: str = "base") -> Tuple[Optional[Any], s
         return None, "unavailable"
 
 
+def sanitize_word_timestamps(
+    words: List[Dict[str, Any]],
+    max_word_dur: float = 1.25,
+) -> List[Dict[str, Any]]:
+    """
+    Clean Whisper/LLM word timestamps in spoken order:
+    - removes empty tokens,
+    - enforces strict monotonic non-overlapping [start, end] intervals,
+    - caps hallucinated multi-second Whisper tail stretches so captions never freeze or lag.
+    """
+    cleaned: List[Dict[str, Any]] = []
+    prev_start = 0.0
+    prev_end = 0.0
+
+    for w in words or []:
+        tok = str(w.get("word", "")).strip()
+        if not tok:
+            continue
+        raw_s = max(0.0, float(w.get("start", prev_end)))
+        raw_e = float(w.get("end", raw_s + 0.25))
+
+        # Preserve natural spoken order; trim slight overlaps cleanly instead of dragging backward
+        if raw_s < prev_start:
+            s = prev_end
+        elif raw_s < prev_end:
+            if (prev_end - raw_s) <= 0.28 and cleaned and (raw_s - cleaned[-1]["start"]) >= 0.05:
+                cleaned[-1]["end"] = round(raw_s, 3)
+                prev_end = cleaned[-1]["end"]
+                s = raw_s
+            else:
+                s = prev_end
+        else:
+            s = raw_s
+
+        natural_cap = min(max_word_dur, max(0.42, 0.13 * len(tok) + 0.18))
+        raw_dur = raw_e - s
+        if raw_dur > max_word_dur:
+            e = s + natural_cap
+        elif raw_dur < 0.05:
+            e = s + 0.05
+        else:
+            e = raw_e
+
+        cleaned.append({
+            "word": tok,
+            "start": round(s, 3),
+            "end": round(e, 3),
+        })
+        prev_start = s
+        prev_end = e
+
+    return cleaned
+
+
 def transcribe_local_whisper(
     media_or_audio_path: str,
     model_size: str = "base",
@@ -678,6 +732,7 @@ def transcribe_local_whisper(
                         "end": round(float(w.end), 3),
                     })
 
+    words = sanitize_word_timestamps(words)
     return {
         "language": getattr(info, "language", "en"),
         "text": " ".join(texts),
