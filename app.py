@@ -731,8 +731,8 @@ with st.sidebar:
         max_clips = 3
 
     engine_map = {
-        "Auto Hybrid (Best speed & accuracy)": "auto",
-        "Local GPU + ML (Silero VAD + LightGBM)": "local_gpu",
+        "Auto Hybrid (GPU + Cloud)": "auto",
+        "Local GPU + ML (Fast Offline)": "local_gpu",
         "Cloud Fast API (Groq / Gemini)": "cloud",
     }
     engine_label = st.selectbox(
@@ -844,20 +844,125 @@ with st.sidebar:
 
 
 # =============================================================================
-# HEADER & NAVIGATION TABS
+# SCOPED VISUAL POLISH + COOL HERO HEADER BANNER
 # =============================================================================
-hdr_left, hdr_right = st.columns([3.0, 2.0], vertical_alignment="center")
-with hdr_left:
-    st.title("ClipPulse Studio", icon=":material/movie_filter:", anchor=False)
-    st.caption("AI video clipper & short-form editor · Department of Information Technology (GLBITM)")
-with hdr_right:
-    with st.container(horizontal=True, horizontal_alignment="right"):
-        st.badge("NVIDIA NVENC GPU" if nvenc_ok else "CPU Mode", icon=":material/memory:", color="green" if nvenc_ok else "blue")
-        st.badge(
-            "Hybrid LightGBM + VAD" if hybrid_hw.get("ml_ranker_ok") else "Hybrid AI",
-            icon=":material/auto_awesome:",
-            color="blue",
-        )
+st.html(
+    """
+    <style>
+      .st-key-studio_input_card {
+        background: #FFFFFF;
+        border-radius: 18px !important;
+        border: 1px solid #D8E6FB !important;
+        box-shadow: 0 14px 36px -16px rgba(37, 99, 235, 0.16);
+      }
+      .st-key-btn_yt button,
+      .st-key-btn_demo_sample button,
+      .st-key-btn_upload button {
+        background: linear-gradient(135deg, #2563EB 0%, #0EA5E9 100%) !important;
+        border: none !important;
+        color: #FFFFFF !important;
+        font-weight: 600 !important;
+        box-shadow: 0 8px 20px -6px rgba(37, 99, 235, 0.45) !important;
+        transition: transform 0.16s ease, box-shadow 0.16s ease !important;
+      }
+      .st-key-btn_yt button:hover,
+      .st-key-btn_demo_sample button:hover,
+      .st-key-btn_upload button:hover {
+        transform: translateY(-1px) !important;
+        box-shadow: 0 12px 24px -6px rgba(14, 165, 233, 0.55) !important;
+      }
+      .cp-hero {
+        background: linear-gradient(135deg, #FFFFFF 0%, #EFF6FF 45%, #ECFEFF 100%);
+        border: 1px solid #CBE0FD;
+        border-radius: 18px;
+        padding: 18px 24px;
+        margin-bottom: 14px;
+        box-shadow: 0 12px 32px -16px rgba(37, 99, 235, 0.18);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 14px;
+      }
+      .cp-hero-eyebrow {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        color: #0284C7;
+        background: #E0F2FE;
+        border: 1px solid #BAE6FD;
+        padding: 3px 10px;
+        border-radius: 999px;
+        margin-bottom: 6px;
+      }
+      .cp-hero-title {
+        margin: 0;
+        font-size: 30px;
+        font-weight: 800;
+        line-height: 1.15;
+        color: #0F172A;
+      }
+      .cp-hero-accent {
+        background: linear-gradient(135deg, #2563EB 0%, #06B6D4 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+      }
+      .cp-hero-sub {
+        margin: 5px 0 0 0;
+        font-size: 13.5px;
+        color: #475569;
+      }
+      .cp-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      .cp-pill {
+        font-size: 12px;
+        font-weight: 600;
+        padding: 6px 12px;
+        border-radius: 999px;
+        border: 1px solid transparent;
+        white-space: nowrap;
+      }
+      .cp-pill-green { background: #ECFDF5; color: #047857; border-color: #A7F3D0; }
+      .cp-pill-blue  { background: #EFF6FF; color: #1D4ED8; border-color: #BFDBFE; }
+      .cp-pill-cyan  { background: #ECFEFF; color: #0E7490; border-color: #A5F3FC; }
+      .cp-mini-stage {
+        border-radius: 12px;
+        padding: 14px 12px;
+        text-align: center;
+        margin-bottom: 10px;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+      }
+    </style>
+    """
+)
+
+gpu_pill_cls = "cp-pill cp-pill-green" if nvenc_ok else "cp-pill cp-pill-blue"
+gpu_pill_txt = "⚡ NVIDIA NVENC GPU Ready" if nvenc_ok else "☁️ Cloud x264 Encoder"
+ml_pill_txt = "🧠 LightGBM + Silero VAD" if hybrid_hw.get("ml_ranker_ok") else "🧠 Hybrid AI Ranker"
+asr_pill_txt = "🎙️ Groq + Whisper Ready" if (is_groq_ready or is_gemini_ready) else "🎙️ Local Whisper Ready"
+
+st.html(
+    f"""
+    <div class="cp-hero">
+      <div>
+        <span class="cp-hero-eyebrow">HYBRID AI SHORT-FORM STUDIO · B.TECH IT (GLBITM)</span>
+        <h1 class="cp-hero-title"><span class="cp-hero-accent">ClipPulse</span> Studio</h1>
+        <p class="cp-hero-sub">Turn long YouTube videos, podcasts, lectures &amp; streams into synced 9:16 viral shorts with smart climax endings.</p>
+      </div>
+      <div class="cp-pills">
+        <span class="{gpu_pill_cls}">{gpu_pill_txt}</span>
+        <span class="cp-pill cp-pill-blue">{ml_pill_txt}</span>
+        <span class="cp-pill cp-pill-cyan">{asr_pill_txt}</span>
+      </div>
+    </div>
+    """
+)
 
 tab_studio, tab_styles, tab_overview = st.tabs(
     [
@@ -877,7 +982,7 @@ if tab_studio.open:
         source_to_run: Optional[str] = None
         trigger_analysis = False
 
-        with st.container(border=True):
+        with st.container(border=True, key="studio_input_card"):
             src_mode = st.segmented_control(
                 "Choose video source",
                 options=["YouTube link", "Upload local file", "Built-in demo"],
@@ -1221,9 +1326,54 @@ if tab_studio.open:
                         status_box.update(label="Clip rendering failed", state="error")
                         st.error(f"Render error: {exc}", title="Rendering error", icon=":material/error:")
 
-        # Results Workspace
+        # Results Workspace (or engaging cool quick-start guide when empty)
         analysis = st.session_state.analysis
         active_source = st.session_state.active_source
+
+        if not (analysis and analysis.get("clips")):
+            st.space("small")
+            st.markdown("##### :material/auto_awesome: How ClipPulse creates viral shorts")
+            with st.grid(3, gap="medium"):
+                intro_steps = [
+                    (
+                        ":material/link: 1. Paste link or try demo",
+                        "#EFF6FF",
+                        "#2563EB",
+                        "Drop any YouTube video, podcast, lecture, or livestream link (with optional Start time), upload an MP4/MKV file, or click Built-in demo above.",
+                    ),
+                    (
+                        ":material/psychology: 2. Hybrid AI finds the climax",
+                        "#ECFEFF",
+                        "#0891B2",
+                        "Silero VAD + our trained LightGBM ranker + Story AI select complete self-contained moments ending cleanly on punchlines and verdicts.",
+                    ),
+                    (
+                        ":material/rocket_launch: 3. GPU renders & queues clips",
+                        "#F5F3FF",
+                        "#4F46E5",
+                        "Tracks active speakers across 6 vertical layouts, burns synced Hinglish/English captions with 3D emojis, and pre-renders Clip #2 & #3 silently.",
+                    ),
+                ]
+                for step_title, tint_bg, tint_fg, step_desc in intro_steps:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown(f"**{step_title}**")
+                        st.caption(step_desc)
+
+            st.space("small")
+            st.markdown("##### :material/dashboard_customize: Smart layouts & creator tools included")
+            with st.grid(3, gap="medium"):
+                showcase_items = [
+                    ("Auto speaker crop (9:16)", "blue", ":material/center_focus_strong:", "Tracks speakers via MediaPipe BlazeFace + lip motion so subjects stay centered."),
+                    ("Gameplay & webcam split", "violet", ":material/splitscreen:", "Auto-locates corner facecams above full-screen gameplay or coding demos."),
+                    ("Zero-lag climax endings", "green", ":material/cut:", "VAD-chunked Whisper + semantic end-snapping finishes full sentences cleanly."),
+                    ("Instant heatmap replay", "orange", ":material/whatshot:", "Toggle Fast replay heatmap mode to jump straight to peak rewatched moments."),
+                    ("Synced English & Hinglish", "blue", ":material/closed_caption:", "Parallel batch translation preserves exact lip sync with zero raw Hindi tail leaks."),
+                    ("AI covers & social tags", "violet", ":material/photo_library:", "Export 9:16 & 16:9 thumbnails plus YouTube, Instagram, TikTok & LinkedIn copy."),
+                ]
+                for sc_title, sc_col, sc_ico, sc_desc in showcase_items:
+                    with st.container(border=True, height="stretch"):
+                        st.badge(sc_title, icon=sc_ico, color=sc_col)
+                        st.caption(sc_desc)
 
         if analysis and analysis.get("clips"):
             clips = analysis["clips"]
@@ -1570,17 +1720,60 @@ if tab_styles.open:
         st.caption("Choose any preset below or from the sidebar. Fonts are automatically embedded when rendering.")
 
         cards_info = [
-            ("Pulse Hormozi", "Montserrat ExtraBold", "High-contrast green and yellow active word cycling with slight energetic tilt.", "green"),
-            ("Beast Mode", "Bangers Comic", "Bold comic-book uppercase typography paired with punchy yellow/orange accents.", "orange"),
-            ("Neon Cyber", "Anton Display", "Sharp electric cyan glow designed for gaming streams, tech demos, and explainers.", "blue"),
-            ("Submagic Pill", "Montserrat ExtraBold", "Highlighted rounded yellow pill following the currently spoken word.", "yellow"),
-            ("Editorial Gold", "Playfair Display Italic", "Refined serif lettering with warm gold active word emphasis for talks & podcasts.", "violet"),
-            ("Minimal Glass", "Poppins ExtraBold", "Subtle dark frosted container keeping attention cleanly on lecture slides or scenes.", "gray"),
+            (
+                "Pulse Hormozi",
+                "Montserrat ExtraBold",
+                "High-contrast green and yellow active word cycling with slight energetic tilt.",
+                "green",
+                "linear-gradient(135deg,#0F172A,#1E293B)",
+                "<span style='color:#FFFFFF;'>WATCH </span><span style='color:#39FF14;'>THIS </span><span style='color:#FFE600;'>NOW!</span>",
+            ),
+            (
+                "Beast Mode",
+                "Bangers Comic",
+                "Bold comic-book uppercase typography paired with punchy yellow/orange accents.",
+                "orange",
+                "linear-gradient(135deg,#1E1B4B,#312E81)",
+                "<span style='color:#FDE047;'>CRAZY </span><span style='color:#FB923C;'>MOMENT 🔥</span>",
+            ),
+            (
+                "Neon Cyber",
+                "Anton Display",
+                "Sharp electric cyan glow designed for gaming streams, tech demos, and explainers.",
+                "blue",
+                "linear-gradient(135deg,#082F49,#0F172A)",
+                "<span style='color:#22D3EE;'>NEXT-GEN </span><span style='color:#F472B6;'>AI CLIP</span>",
+            ),
+            (
+                "Submagic Pill",
+                "Montserrat ExtraBold",
+                "Highlighted rounded yellow pill following the currently spoken word.",
+                "yellow",
+                "linear-gradient(135deg,#18181B,#27272A)",
+                "<span style='color:#F8FAFC;'>WAIT </span><span style='background:#FACC15;color:#111827;padding:2px 8px;border-radius:6px;'>FOR IT</span>",
+            ),
+            (
+                "Editorial Gold",
+                "Playfair Display Italic",
+                "Refined serif lettering with warm gold active word emphasis for talks & podcasts.",
+                "violet",
+                "linear-gradient(135deg,#1C1917,#292524)",
+                "<span style='color:#FAFAF9;font-style:italic;'>The real </span><span style='color:#FBBF24;font-style:italic;'>turning point</span>",
+            ),
+            (
+                "Minimal Glass",
+                "Poppins ExtraBold",
+                "Subtle dark frosted container keeping attention cleanly on lecture slides or scenes.",
+                "gray",
+                "linear-gradient(135deg,#334155,#1E293B)",
+                "<span style='background:rgba(255,255,255,0.14);color:#F8FAFC;padding:4px 10px;border-radius:8px;'>Key takeaway</span>",
+            ),
         ]
 
         with st.grid(3, gap="medium"):
-            for cname, font_lbl, desc, badge_col in cards_info:
+            for cname, font_lbl, desc, badge_col, prev_bg, prev_html in cards_info:
                 with st.container(border=True, height="stretch"):
+                    st.html(f'<div class="cp-mini-stage" style="background:{prev_bg};font-size:16px;">{prev_html}</div>')
                     with st.container(horizontal=True, vertical_alignment="center"):
                         st.markdown(f"**{cname}**")
                         if cname == style_name:

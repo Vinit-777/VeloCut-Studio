@@ -1,26 +1,26 @@
 [theme]
 base = "light"
 primaryColor = "#2563EB"
-backgroundColor = "#F8FAFC"
-secondaryBackgroundColor = "#EFF6FF"
+backgroundColor = "#F3F7FF"
+secondaryBackgroundColor = "#EBF2FE"
 textColor = "#0F172A"
-borderColor = "#BFDBFE"
+borderColor = "#D6E4FA"
 linkColor = "#0284C7"
 font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
 headingFont = "'Plus Jakarta Sans':https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
-baseRadius = "12px"
-buttonRadius = "10px"
+baseRadius = "14px"
+buttonRadius = "12px"
 showWidgetBorder = true
-showSidebarBorder = true
-paddingTop = "1.25rem"
+showSidebarBorder = false
+paddingTop = "1.1rem"
 paddingBottom = "2rem"
 
 [theme.sidebar]
-backgroundColor = "#F1F5F9"
-secondaryBackgroundColor = "#E2E8F0"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F1F5FF"
 textColor = "#0F172A"
 codeTextColor = "#0F172A"
-borderColor = "#CBD5E1"
+borderColor = "#E2ECFA"
 primaryColor = "#2563EB"
 linkColor = "#0284C7"
 paddingTop = "1rem"
