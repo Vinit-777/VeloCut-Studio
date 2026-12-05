@@ -1,23 +1,81 @@
 import copy
 import glob
 import hashlib
+import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import streamlit as st
+
+st.set_page_config(
+    page_title="ClipPulse — AI Video Clipper & Short-Form Editor",
+    page_icon=":material/movie_edit:",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+def _safe_load_dotenv(env_path: str = ".env") -> None:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+        return
+    except ImportError:
+        pass
+    p = Path(env_path)
+    if not p.exists():
+        return
+    try:
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
+_safe_load_dotenv()
+
+_REQUIRED_PKGS = [
+    ("dotenv", "python-dotenv"),
+    ("numpy", "numpy"),
+    ("plotly", "plotly"),
+    ("groq", "groq"),
+    ("cv2", "opencv-python"),
+    ("mediapipe", "mediapipe"),
+    ("lightgbm", "lightgbm"),
+    ("onnxruntime", "onnxruntime"),
+]
+_MISSING_PKGS = [pkg for mod, pkg in _REQUIRED_PKGS if importlib.util.find_spec(mod) is None]
+if _MISSING_PKGS:
+    st.error(
+        f"**Wrong Python environment detected:** ClipPulse is running inside `{sys.executable}` where packages `{', '.join(_MISSING_PKGS)}` are not installed.\n\n"
+        "Please launch using the project virtual environment:\n"
+        "```powershell\n"
+        ".\\.venv\\Scripts\\streamlit.exe run app.py\n"
+        "```\n"
+        "Or double-click / run `.\\start_clippulse.bat` in `d:\\ClipPulse`.",
+        title="Virtual environment (.venv) required",
+        icon=":material/terminal:",
+    )
+    st.stop()
+
 import numpy as np
 import plotly.graph_objects as go
-import streamlit as st
-from dotenv import load_dotenv
-
-load_dotenv()
 
 from yt_auth import (
     is_valid_cookie_file,
@@ -48,17 +106,6 @@ from marketing_ai import (
     get_recommended_frame_timestamps,
 )
 from video_studio import STYLE_PRESETS, check_nvenc_available, render_viral_reel
-
-
-# =============================================================================
-# PAGE CONFIGURATION
-# =============================================================================
-st.set_page_config(
-    page_title="ClipPulse — AI Video Clipper & Short-Form Editor",
-    page_icon=":material/movie_edit:",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
 
 
 # =============================================================================

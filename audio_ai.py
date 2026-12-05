@@ -11,8 +11,13 @@ from pathlib import Path
 from typing import Dict, List, Any, Callable, Optional, Tuple
 
 import numpy as np
-from dotenv import load_dotenv
 from groq import Groq
+
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:  # type: ignore
+        return False
 
 from hybrid_ai import (
     analyze_silero_vad,
