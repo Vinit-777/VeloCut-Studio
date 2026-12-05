@@ -927,9 +927,11 @@ def _find_clean_sentence_end(
     target_dur: float,
     max_file_dur: float,
     allow_llm_end: bool = True,
+    hook_context: str = "",
+    payoff_hint: str = "",
 ) -> float:
-    low_bound = max(12.0, target_dur - 12.0)
-    high_bound = min(max_file_dur, target_dur + 5.2)
+    low_bound = max(14.0, target_dur - 7.5)
+    high_bound = min(max_file_dur, target_dur + 6.3)
 
     punct_candidates: List[float] = []
     for seg in segments:
@@ -954,7 +956,7 @@ def _find_clean_sentence_end(
         if (abs(best_p - target_dur) <= 1.2 and len(punct_candidates) == 1) or not allow_llm_end:
             return _snap_end_in_gap(best_p, words, max_file_dur)
 
-    # Zero-extra-wall-time (~0.3s parallel) semantic climax snap when ASR lacks sentence punctuation or has multiple endings
+    # Zero-extra-wall-time (~0.3s parallel) semantic climax snap with full opening hook context
     if allow_llm_end and len(words) >= 8:
         trail_start = max(10.0, low_bound - 2.0)
         cand_items: List[Tuple[int, Dict[str, Any]]] = [
@@ -962,6 +964,13 @@ def _find_clean_sentence_end(
             if trail_start <= float(w["end"]) <= high_bound - 0.15
         ]
         if len(cand_items) >= 5:
+            opening_words_txt = " ".join(str(w.get("word", "")) for w in words[:26]).strip()
+            ctx_line = f"OPENING SPEECH: {opening_words_txt}\n" if opening_words_txt else ""
+            if hook_context:
+                ctx_line += f"CLIP HOOK IDEA: {hook_context}\n"
+            if payoff_hint:
+                ctx_line += f"EXPECTED PAYOFF: {payoff_hint}\n"
+
             parts: List[str] = []
             for pos, (idx, w) in enumerate(cand_items):
                 parts.append(f"[{idx}]{w['word']}({float(w['end']):.1f}s)")
@@ -971,23 +980,23 @@ def _find_clean_sentence_end(
                         parts.append(f"[PAUSE {gap_s:.2f}s]")
             annotated_tail = " ".join(parts)
             prompt = (
-                f"Below are numbered trailing words with timestamps and pauses from a short reel "
-                f"(target duration ~{target_dur:.1f}s, allowed window {low_bound:.1f}s to {high_bound - 0.15:.1f}s).\n"
-                "Pick the SINGLE word index [ID] where a COMPLETE thought, punchline, answer, or climax cleanly ENDS.\n"
+                f"{ctx_line}"
+                f"Trailing speech below has timestamps & pauses (preferred end ~{target_dur:.1f}s, allowed {low_bound:.1f}s to {high_bound - 0.15:.1f}s).\n"
+                "Pick the SINGLE word index [ID] that gives the SHORTEST-OR-LONGEST BEST ENDING where the opening setup reaches an UNDENIABLE payoff, verdict, or complete dramatic punchline.\n"
                 "CRITICAL RULES:\n"
-                "- NEVER stop mid-clause, mid-question setup, or on an unfinished 'when/if/because/so/but/which/and/जब/लेकिन/अगर/चाहे/कि/और/तो' setup clause (for example, 'लेकिन जब आनलाइन में पढ़ाना शुरू किया' is an INCOMPLETE 'when...' setup — keep going until the main point finishes!).\n"
-                "- Prefer ending RIGHT AFTER a strong verdict, payoff, punchline, or [PAUSE] where the complete sentence lands.\n"
-                "- Flexibly shorten or extend within the allowed window so the ending feels 100% complete.\n"
+                "- Extend forward (+1 to +6s past preferred end) if the real punchline/result happens slightly later in TRAILING SPEECH!\n"
+                "- NEVER cut early in the middle of an explanation/list before the conclusion, verdict, or impact sentence finishes.\n"
+                "- NEVER stop on a hanging clause ('when/if/because/so/but/that/which/जब/लेकिन/अगर/चाहे/कि/और/तो').\n"
                 'Return strictly JSON: {"end_id": <int>}\n\n'
                 f"TRAILING SPEECH:\n{annotated_tail}"
             )
             raw_end_json, _ = call_hybrid_llm(
                 prompt=prompt,
-                system_prompt="Return ONLY valid JSON: {\"end_id\": <int>} picking the cleanest complete sentence/climax ending.",
+                system_prompt="Return ONLY valid JSON: {\"end_id\": <int>} picking the cleanest, highest-climax complete ending.",
                 json_mode=True,
                 temperature=0.05,
                 fast=True,
-                max_tokens=320,
+                max_tokens=360,
             )
             if raw_end_json:
                 try:
@@ -1039,111 +1048,125 @@ def convert_words_language(
     words: List[Dict[str, Any]],
     caption_lang: str = "hinglish",
 ) -> List[Dict[str, Any]]:
+    import concurrent.futures
+
     words = sanitize_word_timestamps(words)
     if not words or caption_lang == "native":
         return words
-
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
 
     if caption_lang == "hinglish":
         non_latin_count = sum(1 for w in words if _has_non_latin(w.get("word", "")))
         if non_latin_count == 0:
             return words
-        if not api_key:
-            return [
-                {
-                    "word": _devanagari_to_hinglish_fallback(w["word"]),
-                    "start": w["start"],
-                    "end": w["end"],
-                }
-                for w in words
-            ]
 
-        # Chunk words in groups of up to 28 for guaranteed 1-to-1 indexed LLM translation
-        client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
-        chunk_size = 28
-        result_words: List[Dict[str, Any]] = []
+        chunk_size = 24
+        batches = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
 
-        for c_idx in range(0, len(words), chunk_size):
-            chunk = words[c_idx : c_idx + chunk_size]
+        def _conv_hinglish_batch(chunk: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             input_dict = {str(i): str(w["word"]).strip() for i, w in enumerate(chunk)}
-
             prompt = (
                 "Convert this numbered JSON dictionary of spoken Hindi/Devanagari words into natural "
-                "Indian Hinglish (clean Latin letters A-Z) for viral Instagram Reels / YouTube Shorts captions.\n"
+                "Indian Hinglish (clean Latin letters A-Z ONLY — zero Devanagari characters!) for Reels captions.\n"
                 "Rules:\n"
-                f"1. Return a JSON object with the EXACT same keys '0' through '{len(chunk) - 1}'.\n"
-                "2. Keep all English words in standard English spelling (e.g., 'college', 'technology', 'startup').\n"
-                "3. Convert Hindi/Devanagari words to popular colloquial Hinglish (e.g. 'yeh', 'hai', 'karega', 'nahi', 'toh', 'apna', 'dosto', 'kaise').\n"
-                "4. Fix obvious speech-to-text typos.\n\n"
+                f"1. Return JSON with EXACT keys '0' through '{len(chunk) - 1}'.\n"
+                "2. Keep all English words in standard English spelling.\n"
+                "3. Transliterate every Hindi/Devanagari word cleanly into everyday Latin Hinglish ('yeh', 'hai', 'toh', 'matlab').\n\n"
                 f"INPUT:\n{json.dumps(input_dict, ensure_ascii=False)}"
             )
             converted_map: Dict[str, str] = {}
-            try:
-                comp = client.chat.completions.create(
-                    model="openai/gpt-oss-20b",
-                    messages=[{"role": "user", "content": prompt}],
-                    response_format={"type": "json_object"},
-                    temperature=0.1,
-                    reasoning_effort="low",
-                )
-                parsed = json.loads(comp.choices[0].message.content)
-                if isinstance(parsed, dict):
-                    converted_map = {str(k): str(v).strip() for k, v in parsed.items()}
-            except Exception:
-                converted_map = {}
+            raw_out, _ = call_hybrid_llm(prompt=prompt, json_mode=True, temperature=0.1, fast=True, max_tokens=900)
+            if raw_out:
+                try:
+                    parsed = json.loads(raw_out)
+                    if isinstance(parsed, dict):
+                        converted_map = {str(k): str(v).strip() for k, v in parsed.items()}
+                except Exception:
+                    converted_map = {}
 
+            out_chunk: List[Dict[str, Any]] = []
             for i, w in enumerate(chunk):
                 hw = converted_map.get(str(i), "").strip()
                 if not hw or _has_non_latin(hw):
                     hw = _devanagari_to_hinglish_fallback(w["word"])
-                result_words.append({
-                    "word": hw,
-                    "start": w["start"],
-                    "end": w["end"],
-                })
+                out_chunk.append({"word": hw, "start": w["start"], "end": w["end"]})
+            return out_chunk
 
-        return result_words
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(batches))) as pool:
+            res_batches = list(pool.map(_conv_hinglish_batch, batches))
+        return sanitize_word_timestamps([w for b in res_batches for w in b])
 
-    if caption_lang == "english" and api_key:
-        try:
-            client = Groq(api_key=api_key, timeout=25.0, max_retries=1)
-            # Group into natural phrases based on punctuation or silence gaps > 0.40s
-            phrases: List[List[Dict[str, Any]]] = []
-            curr_phrase: List[Dict[str, Any]] = []
+    if caption_lang == "english":
+        phrases: List[List[Dict[str, Any]]] = []
+        curr_phrase: List[Dict[str, Any]] = []
 
-            for i, w in enumerate(words):
-                curr_phrase.append(w)
-                txt = str(w.get("word", "")).strip()
-                has_punct = bool(txt and txt[-1] in ".?!।,;:")
-                is_gap = (i + 1 < len(words) and (words[i + 1]["start"] - w["end"]) >= 0.22)
-                span_s = float(w["end"]) - float(curr_phrase[0]["start"])
-                is_long = len(curr_phrase) >= 5 or span_s >= 2.0
-                if has_punct or is_gap or is_long or (i + 1 == len(words)):
-                    phrases.append(curr_phrase)
-                    curr_phrase = []
+        for i, w in enumerate(words):
+            curr_phrase.append(w)
+            txt = str(w.get("word", "")).strip()
+            has_punct = bool(txt and txt[-1] in ".?!।,;:")
+            is_gap = (i + 1 < len(words) and (words[i + 1]["start"] - w["end"]) >= 0.22)
+            span_s = float(w["end"]) - float(curr_phrase[0]["start"])
+            is_long = len(curr_phrase) >= 5 or span_s >= 2.0
+            if has_punct or is_gap or is_long or (i + 1 == len(words)):
+                phrases.append(curr_phrase)
+                curr_phrase = []
 
-            phrase_texts = {str(k): " ".join(str(w["word"]).strip() for w in p) for k, p in enumerate(phrases)}
+        # Batch into groups of 8 phrases in parallel so trailing keys NEVER drop or stay in Hindi!
+        p_batch_size = 8
+        p_batches = [phrases[b : b + p_batch_size] for b in range(0, len(phrases), p_batch_size)]
+
+        def _translate_phrase_batch(p_list: List[List[Dict[str, Any]]]) -> Dict[int, str]:
+            in_map = {str(i): " ".join(str(sw["word"]).strip() for sw in p) for i, p in enumerate(p_list)}
             prompt = (
-                "Translate each numbered spoken phrase into tight, natural English matching the spoken length "
-                "for short-form Instagram Reels / YouTube Shorts captions.\n"
-                f"Return a JSON object with the EXACT same keys '0' through '{len(phrases) - 1}': {{\"0\": \"...\", ...}}\n\n"
-                f"INPUT PHRASES:\n{json.dumps(phrase_texts, ensure_ascii=False)}"
+                "Translate EVERY numbered phrase below into concise, idiomatic 100% ENGLISH (Latin alphabet ONLY — NEVER leave Hindi/Devanagari script!).\n"
+                f"Return a JSON object containing ALL keys '0' through '{len(p_list) - 1}':\n"
+                f"INPUT:\n{json.dumps(in_map, ensure_ascii=False)}"
             )
-            comp = client.chat.completions.create(
-                model="openai/gpt-oss-20b",
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-                temperature=0.2,
-                reasoning_effort="low",
-            )
-            trans_map = json.loads(comp.choices[0].message.content)
+            raw_t, _ = call_hybrid_llm(prompt=prompt, json_mode=True, temperature=0.15, fast=True, max_tokens=950)
+            out_m: Dict[int, str] = {}
+            if raw_t:
+                try:
+                    parsed = json.loads(raw_t)
+                    if isinstance(parsed, dict):
+                        for k_str, val in parsed.items():
+                            if str(k_str).isdigit():
+                                out_m[int(k_str)] = str(val).strip()
+                except Exception:
+                    pass
 
-            en_words: List[Dict[str, Any]] = []
-            for k, p in enumerate(phrases):
-                en_sentence = str(trans_map.get(str(k), "")).strip()
-                tokens = en_sentence.split() if en_sentence else [w["word"] for w in p]
-                # Map translated tokens proportionally onto actual active word intervals inside the micro-phrase
+            # Targeted second pass ONLY if any phrase was skipped or leaked non-Latin Hindi script
+            bad_idxs = [i for i in range(len(p_list)) if not out_m.get(i) or _has_non_latin(out_m[i])]
+            if bad_idxs:
+                fix_map = {str(i): in_map[str(i)] for i in bad_idxs}
+                fix_prompt = (
+                    "Translate EVERY phrase below completely into natural ENGLISH (strictly ASCII/Latin words, zero Hindi characters):\n"
+                    f"INPUT:\n{json.dumps(fix_map, ensure_ascii=False)}"
+                )
+                raw_fix, _ = call_hybrid_llm(prompt=fix_prompt, json_mode=True, temperature=0.1, fast=False, max_tokens=700)
+                if raw_fix:
+                    try:
+                        parsed_fix = json.loads(raw_fix)
+                        if isinstance(parsed_fix, dict):
+                            for k_str, val in parsed_fix.items():
+                                if str(k_str).isdigit() and str(val).strip() and not _has_non_latin(str(val)):
+                                    out_m[int(k_str)] = str(val).strip()
+                    except Exception:
+                        pass
+            return out_m
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(p_batches))) as pool:
+            translated_batches = list(pool.map(_translate_phrase_batch, p_batches))
+
+        en_words: List[Dict[str, Any]] = []
+        for b_idx, p_list in enumerate(p_batches):
+            t_dict = translated_batches[b_idx]
+            for k, p in enumerate(p_list):
+                en_sentence = str(t_dict.get(k, "")).strip()
+                if not en_sentence or _has_non_latin(en_sentence):
+                    # Last-resort Latin safety: never leak raw Devanagari script when English was selected
+                    tokens = [_devanagari_to_hinglish_fallback(w["word"]) for w in p]
+                else:
+                    tokens = en_sentence.split()
+
                 src_spans = [(float(sw["start"]), max(float(sw["start"]) + 0.06, float(sw["end"]))) for sw in p]
                 src_durs = [e - s for s, e in src_spans]
                 tot_active = max(0.12, sum(src_durs))
@@ -1166,10 +1189,8 @@ def convert_words_language(
                         "start": round(ts, 3),
                         "end": round(te, 3),
                     })
-            if en_words:
-                return sanitize_word_timestamps(en_words)
-        except Exception:
-            pass
+        if en_words:
+            return sanitize_word_timestamps(en_words)
 
     return [
         {"word": _devanagari_to_hinglish_fallback(w["word"]), "start": w["start"], "end": w["end"]}
@@ -1182,30 +1203,34 @@ def _transcribe_vad_chunked(
     file_dur: float,
     temp_dir: str,
     engine_mode: str = "auto",
+    max_chunk_s: float = 22.0,
+    pause_times: Optional[List[float]] = None,
 ) -> Dict[str, Any]:
     """
-    Split >22s clips at Silero VAD silence boundaries into <=21s chunks run in parallel.
+    Split >22s audio at Silero VAD silence boundaries into parallel <=max_chunk_s chunks.
     Eliminates Whisper's 25-30s context degradation and trailing word-drop stalls.
     """
     import concurrent.futures
 
-    if file_dur <= 22.0:
+    if file_dur <= max_chunk_s:
         return transcribe_audio(mp3_path, engine_mode=engine_mode)
 
-    pause_times: List[float] = []
-    try:
-        pcm = decode_audio_pcm_16k(mp3_path)
-        vad_info = analyze_silero_vad(mp3_path, samples_16k=pcm)
-        pause_times = [float(p) for p in (vad_info.get("pause_times") or [])]
-    except Exception:
-        pause_times = []
+    local_pauses: List[float] = [float(p) for p in (pause_times or [])]
+    if not local_pauses:
+        try:
+            pcm = decode_audio_pcm_16k(mp3_path)
+            vad_info = analyze_silero_vad(mp3_path, samples_16k=pcm)
+            local_pauses = [float(p) for p in (vad_info.get("pause_times") or [])]
+        except Exception:
+            local_pauses = []
 
+    step_ideal = max(14.0, max_chunk_s - 4.0)
     cuts: List[float] = [0.0]
     cur = 0.0
-    while (file_dur - cur) > 22.0:
-        target = cur + 18.0
-        cands = [p for p in pause_times if (cur + 11.0) <= p <= min(file_dur - 5.0, cur + 21.5)]
-        nxt = min(cands, key=lambda p: abs(p - target)) if cands else min(file_dur, cur + 18.5)
+    while (file_dur - cur) > max_chunk_s:
+        target = cur + step_ideal
+        cands = [p for p in local_pauses if (cur + 11.0) <= p <= min(file_dur - 5.0, cur + max_chunk_s)]
+        nxt = min(cands, key=lambda p: abs(p - target)) if cands else min(file_dur, cur + step_ideal)
         if nxt <= cur + 4.0:
             break
         cuts.append(round(nxt, 3))
@@ -1284,6 +1309,8 @@ def transcribe_and_snap_clip(
     caption_lang: str = "hinglish",
     temp_dir: str = "temp",
     engine_mode: str = "auto",
+    hook_context: str = "",
+    payoff_hint: str = "",
 ) -> Dict[str, Any]:
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
     tmp_mp3 = str(Path(temp_dir) / f"clip_sync_{uuid.uuid4().hex[:8]}.mp3")
@@ -1309,6 +1336,8 @@ def transcribe_and_snap_clip(
             target_dur,
             file_dur,
             allow_llm_end=(engine_mode != "local_gpu"),
+            hook_context=hook_context,
+            payoff_hint=payoff_hint,
         )
         snapped_words = [w for w in raw_words if w["start"] < clean_end - 0.10 and w["end"] <= clean_end + 0.04]
         final_words = convert_words_language(snapped_words, caption_lang=caption_lang)
@@ -1532,10 +1561,10 @@ TOTAL LENGTH: {duration:.1f}s
 Read the numbered transcript segments ([#ID | start-end | E:score]) carefully and select the TOP {num_clips} non-overlapping viral clips.
 
 STRICT QUALITY RULES:
-1. Pick exact integer "start_id" and "end_id" from [#ID] tags (~{min_dur}-{max_dur}s preferred, flexibly {flex_min}-{flex_max}s if needed to finish the climax cleanly!).
-2. NEVER start "start_id" mid-sentence — start cleanly at a fresh sentence, question, or hook!
-3. NEVER pick random middle setup without its twist, conclusion, or takeaway actually spoken inside [start_id..end_id].
-4. THE ENDING IS EVERYTHING: ALWAYS end "end_id" RIGHT AFTER a complete punchline, verdict, answer, or emotional peak that actually exists at that [#ID]. NEVER end mid-sentence or on an unfinished setup ("so...", "because...", "and...", "when...", "चाहे...", "कि...", "लेकिन जब...").
+1. SELF-CONTAINED MINI-STORY RULE: A first-time viewer MUST understand `[start_id]` immediately with zero missing context, and `[end_id]` MUST deliver an undeniable climax, punchline, answer, or takeaway (NOT a trailing process explanation).
+2. Pick exact integer "start_id" and "end_id" from [#ID] tags (~{min_dur}-{max_dur}s preferred, flexibly {flex_min}-{flex_max}s if needed to finish the climax cleanly!).
+3. Prefer complete arcs strictly inside `[0..{max(15.0, duration - 3.0):.0f}s]` rather than clips touching the final edge unless the whole video ends there.
+4. "ending_quote": quote the EXACT final 4-6 words spoken at `end_id` so the ending climax is verified directly from text.
 5. "hook_title" MUST be punchy ENGLISH, 3 to 5 words MAX, ALL CAPS.
 6. Write "social_caption": a punchy 1-line Instagram/TikTok caption with 4 viral hashtags.
 
@@ -1548,6 +1577,7 @@ Return strictly this JSON:
       "hook_title": "HOW ONE MOMENT CHANGED EVERYTHING",
       "category": "Shocking Story / Reaction / Fact / Insight",
       "opening_hook": "What grabs attention in the first 3 seconds.",
+      "ending_quote": "exact last words spoken at end_id",
       "ending_payoff": "The twist, punchline, or cliffhanger that completes the clip.",
       "reason": "One concise sentence explaining why viewers will watch till the end.",
       "social_caption": "You won't believe how this ended 🤯🔥 #viral #reels #shorts #trending",
@@ -1859,7 +1889,7 @@ def analyze_video(
         if start_offset <= 0.0 and _is_url(source):
             start_offset = _parse_url_timestamp(source)
 
-        scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (220 if _is_url(source) else None)
+        scan_cap = 90 if (fast_heatmap_mode and _is_url(source)) else (240 if _is_url(source) else None)
         log("Extracting 16 kHz mono audio & Silero VAD profile...", 0.25)
         t0 = time.perf_counter()
         prefetched_audio_url = (
@@ -1901,9 +1931,16 @@ def analyze_video(
             timings["transcribe_s"] = 0.0
             needs_word_sync = True
         else:
-            log("Transcribing speech (Groq / CUDA Whisper)...", 0.55)
+            log("Transcribing speech (VAD-chunked Groq / CUDA Whisper)...", 0.55)
             t0 = time.perf_counter()
-            transcript = transcribe_audio(audio_info["mp3_path"], engine_mode=engine_mode)
+            transcript = _transcribe_vad_chunked(
+                audio_info["mp3_path"],
+                float(audio_info["duration"]),
+                temp_dir=temp_dir,
+                engine_mode=engine_mode,
+                max_chunk_s=26.0,
+                pause_times=pause_times,
+            )
             timings["transcribe_s"] = round(time.perf_counter() - t0, 2)
             needs_word_sync = False
 

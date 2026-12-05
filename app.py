@@ -518,9 +518,9 @@ def _build_timeline_chart(energy_curve: List[float], clips: List[Dict[str, Any]]
             x=x_sec,
             y=energy_curve,
             mode="lines",
-            line=dict(color="#818CF8", width=2.2),
+            line=dict(color="#2563EB", width=2.4),
             fill="tozeroy",
-            fillcolor="rgba(129, 140, 248, 0.16)",
+            fillcolor="rgba(37, 99, 235, 0.14)",
             hovertemplate="Time: %{x}s<br>Engagement score: %{y:.0f}/100<extra></extra>",
         )
     )
@@ -529,21 +529,21 @@ def _build_timeline_chart(energy_curve: List[float], clips: List[Dict[str, Any]]
         fig.add_vrect(
             x0=c["start"],
             x1=c["end"],
-            fillcolor="rgba(79, 70, 229, 0.24)" if is_shown else "rgba(148, 163, 184, 0.08)",
-            line_width=1.6 if is_shown else 0.8,
-            line_color="#818CF8" if is_shown else "#475569",
+            fillcolor="rgba(37, 99, 235, 0.16)" if is_shown else "rgba(148, 163, 184, 0.12)",
+            line_width=1.8 if is_shown else 0.9,
+            line_color="#2563EB" if is_shown else "#94A3B8",
             line_dash="solid" if is_shown else "dot",
             annotation_text=f"Clip #{c['rank']}",
             annotation_position="top left",
-            annotation_font=dict(color="#F8FAFC" if is_shown else "#94A3B8", size=11),
+            annotation_font=dict(color="#0F172A" if is_shown else "#64748B", size=11),
         )
     fig.update_layout(
         height=230,
         margin=dict(l=8, r=8, t=26, b=10),
         paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="#0F172A",
-        xaxis=dict(title="Timeline (seconds)", gridcolor="#1E293B", color="#94A3B8"),
-        yaxis=dict(title="Score", range=[0, 110], gridcolor="#1E293B", color="#94A3B8"),
+        plot_bgcolor="#FFFFFF",
+        xaxis=dict(title="Timeline (seconds)", gridcolor="#E2E8F0", color="#475569"),
+        yaxis=dict(title="Score", range=[0, 110], gridcolor="#E2E8F0", color="#475569"),
         showlegend=False,
     )
     return fig
@@ -801,15 +801,15 @@ with st.sidebar:
 # =============================================================================
 hdr_left, hdr_right = st.columns([3.0, 2.0], vertical_alignment="center")
 with hdr_left:
-    st.title("ClipPulse Studio", anchor=False)
-    st.caption("AI Video Clipper & Automated Short-Form Editor · Department of Information Technology (GLBITM)")
+    st.title("ClipPulse Studio", icon=":material/movie_filter:", anchor=False)
+    st.caption("AI video clipper & short-form editor · Department of Information Technology (GLBITM)")
 with hdr_right:
     with st.container(horizontal=True, horizontal_alignment="right"):
         st.badge("NVIDIA NVENC GPU" if nvenc_ok else "CPU Mode", icon=":material/memory:", color="green" if nvenc_ok else "blue")
         st.badge(
             "Hybrid LightGBM + VAD" if hybrid_hw.get("ml_ranker_ok") else "Hybrid AI",
             icon=":material/auto_awesome:",
-            color="violet",
+            color="blue",
         )
 
 tab_studio, tab_styles, tab_overview = st.tabs(
@@ -1195,7 +1195,7 @@ if tab_studio.open:
                 m_cols[1].metric("Highlight & VAD scan", f"{t_summary['analysis_s']}s", border=True, height="stretch")
                 m_cols[2].metric("Parallel speech & CV", f"{t_summary['slice_s']}s", border=True, height="stretch")
                 m_cols[3].metric("Slice & 9:16 render", f"{t_summary['render_s']}s", border=True, height="stretch")
-                st.caption(f"Engine: {t_summary['encoder']} · Discovery: {t_summary['discovery']}")
+                st.caption(f":material/bolt: Engine: {t_summary['encoder']} · :material/psychology: Discovery: {t_summary['discovery']}")
 
             st.subheader(f"Generated clips ({shown_count} of {len(clips)})", icon=":material/video_library:")
 
@@ -1566,10 +1566,10 @@ if tab_overview.open:
         st.markdown("#### Four-stage hybrid processing pipeline")
         with st.grid(4, gap="medium"):
             stages = [
-                ("1. Selective fetch & VAD", "Streams target slices via yt-dlp/FFmpeg HTTP seeks and profiles speech activity locally with Silero VAD v5 ONNX + 1-4 kHz FFT presence."),
-                ("2. Trained ML + LLM AI", "Pre-scores candidate arcs in <0.05s via our trained 16-feature LightGBM Hybrid Ranker, refined by Groq / Gemini story-arc & hanging-word guards."),
-                ("3. Parallel CV & GPU", "Runs speech sync concurrently with BlazeFace corner webcam scanning & mouth-motion active speaker tracking for 6 vertical layouts."),
-                ("4. Hardware encode", "Translates Devanagari to natural Hinglish, renders SIMD composited frames, and encodes MP4 via NVIDIA NVENC GPU (with x264 cloud fallback)."),
+                (":material/cloud_download: 1. Selective fetch & VAD", "Streams target slices via HTTP Range / FFmpeg seeks and profiles speech activity locally with Silero VAD v5 ONNX + 1-4 kHz presence."),
+                (":material/psychology: 2. Trained ML + LLM AI", "Pre-scores arcs in <0.05s via our trained 16-feature LightGBM Hybrid Ranker, refined by Groq / Gemini story-arc & climax guards."),
+                (":material/face: 3. Parallel CV & sync", "Runs speech sync concurrently with BlazeFace corner webcam scanning & mouth-motion speaker tracking for 6 vertical layouts."),
+                (":material/rocket_launch: 4. Hardware encode", "Translates Hindi speech cleanly into Hinglish or English, composites kinetic captions, and encodes MP4 via NVIDIA NVENC GPU."),
             ]
             for s_tit, s_desc in stages:
                 with st.container(border=True, height="stretch"):
